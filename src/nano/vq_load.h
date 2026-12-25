@@ -26,6 +26,8 @@ struct Placement {
     struct Run {
         uint32_t file;
         uint64_t src, bytes, dst;   // file offset, length, region offset
+        uint32_t rows = 0, cols = 0;   // a matrix: the shape its header has to give (rows 0: a codebook, no header)
+        bool residual = false;
     };
     std::vector<std::filesystem::path> paths;   // per expert layer (the MTP head's last)
     std::vector<int> versions;                  // per expert layer: 1 or 2

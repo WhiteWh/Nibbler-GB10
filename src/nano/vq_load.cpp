@@ -1,8 +1,20 @@
 // vq_load.cpp - see vq_load.h.
 #include "src/nano/vq_load.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+
+#include <cerrno>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -21,9 +33,69 @@ static_assert(Placement::kExpertsAll == kExperts, "the pointer tables hold every
 constexpr uint64_t kAlign = 256;          // region offsets
 constexpr uint64_t kSector = 4096;        // O_DIRECT
 constexpr uint64_t kChunk = 64ull << 20;  // one read
+constexpr uint64_t kHeader = 128;        // a matrix's own header (vq_gguf.h parse_mat)
 constexpr int kRing = 3;                  // pinned buffers in flight
 
 uint64_t up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
+
+// One part, read past the system's file cache where the file system allows it (O_DIRECT, FILE_FLAG_NO_BUFFERING:
+// offset, size and buffer are multiples of kSector).
+class PartFile {
+public:
+    PartFile() = default;
+    PartFile(const PartFile&) = delete;
+    PartFile& operator=(const PartFile&) = delete;
+#ifdef _WIN32
+    ~PartFile() { if (h_ != INVALID_HANDLE_VALUE) CloseHandle(h_); }
+    bool open(const std::filesystem::path& p) {
+        auto with = [&](DWORD flags) {
+            return CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr);
+        };
+        h_ = with(FILE_FLAG_NO_BUFFERING);
+        direct_ = h_ != INVALID_HANDLE_VALUE;
+        if (!direct_) h_ = with(FILE_FLAG_SEQUENTIAL_SCAN);
+        return h_ != INVALID_HANDLE_VALUE;
+    }
+    // Bytes read, 0 at the file's end, -1 on an error (error()).
+    int64_t read(uint64_t at, uint8_t* to, uint64_t n) {
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(at), ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+        DWORD got = 0;
+        if (ReadFile(h_, to, static_cast<DWORD>(n), &got, &ov)) return got;
+        error_ = GetLastError();
+        return error_ == ERROR_HANDLE_EOF ? 0 : -1;
+    }
+    std::string error() const { return std::format("Windows error {}", error_); }
+    void drop(uint64_t, uint64_t) {}
+#else
+    ~PartFile() { if (fd_ >= 0) ::close(fd_); }
+    bool open(const std::filesystem::path& p) {
+        fd_ = ::open(p.c_str(), O_RDONLY | O_DIRECT);
+        direct_ = fd_ >= 0;
+        if (!direct_) fd_ = ::open(p.c_str(), O_RDONLY);
+        return fd_ >= 0;
+    }
+    int64_t read(uint64_t at, uint8_t* to, uint64_t n) {
+        const ssize_t got = ::pread(fd_, to, n, static_cast<off_t>(at));
+        if (got < 0) error_ = errno;
+        return got;
+    }
+    std::string error() const { return std::strerror(error_); }
+    // The bytes are on the GPU: the file cache need not keep them.
+    void drop(uint64_t at, uint64_t n) { ::posix_fadvise(fd_, static_cast<off_t>(at), static_cast<off_t>(n), POSIX_FADV_DONTNEED); }
+#endif
+    bool direct() const { return direct_; }
+
+private:
+    bool direct_ = false;
+#ifdef _WIN32
+    HANDLE h_ = INVALID_HANDLE_VALUE;
+    DWORD error_ = 0;
+#else
+    int fd_ = -1;
+    int error_ = 0;
+#endif
+};
 
 }  // namespace
 
@@ -47,9 +119,9 @@ Result<Placement> place(const std::filesystem::path& dir, const std::vector<int>
         p.paths.push_back(path);
         p.versions.push_back(L->version);
         std::vector<Placement::Run> runs;
-        auto put = [&](const Tensor* t, uint64_t& off) {
+        auto put = [&](const Tensor* t, uint64_t& off, uint32_t rows = 0, uint32_t cols = 0, bool res = false) {
             off = p.bytes;
-            runs.push_back({fi, t->offset, t->bytes, p.bytes});
+            runs.push_back({fi, t->offset, t->bytes, p.bytes, rows, cols, res});
             p.bytes = up(p.bytes + t->bytes, kAlign);
         };
         put(L->book, p.book[li]);
@@ -57,12 +129,12 @@ Result<Placement> place(const std::filesystem::path& dir, const std::vector<int>
         bool any_res = false;
         for (int e = 0; e < kExperts; ++e) {
             uint64_t* m = &p.mats[(li * kExperts + static_cast<size_t>(e)) * 4];
-            put(L->w1[static_cast<size_t>(e)], m[0]);
-            put(L->w2[static_cast<size_t>(e)], m[1]);
+            put(L->w1[static_cast<size_t>(e)], m[0], kExpertHidden, kLatent);
+            put(L->w2[static_cast<size_t>(e)], m[1], kLatent, kExpertHidden);
             if (v2 && (!hot || (*hot)[li][static_cast<size_t>(e)])) {
                 const uint64_t b0 = p.bytes;
-                put(L->w1r[static_cast<size_t>(e)], m[2]);
-                put(L->w2r[static_cast<size_t>(e)], m[3]);
+                put(L->w1r[static_cast<size_t>(e)], m[2], kExpertHidden, kLatent, true);
+                put(L->w2r[static_cast<size_t>(e)], m[3], kLatent, kExpertHidden, true);
                 p.residual_bytes += p.bytes - b0;
                 ++p.residual_experts;
                 any_res = true;
@@ -185,6 +257,16 @@ Result<Loaded> load(const Placement& p, uint8_t* region, const uint8_t** tables,
 
 namespace {
 
+// A damaged or foreign part must not reach the kernels, which take every shape for granted.
+Result<void> check_header(const uint8_t* head, const Placement::Run& u, const std::string& path) {
+    const auto m = parse_mat(head, std::format("{}, matrix at {}", path, u.src));
+    if (!m) return std::unexpected(m.error());
+    if (m->rows != u.rows || m->cols != u.cols || m->residual != u.residual || m->total > u.bytes)
+        return fail("{}, matrix at {}: the header says {} x {}{}, {} bytes; expected {} x {}{}, at most {}", path, u.src, m->rows,
+                    m->cols, m->residual ? " (residual)" : "", m->total, u.rows, u.cols, u.residual ? " (residual)" : "", u.bytes);
+    return {};
+}
+
 Result<void> read_parts(const Placement& p, uint8_t* region, cudaStream_t s, Loaded& out) {
     // the ring: pinned, page aligned (O_DIRECT), one event per buffer
     struct Ring {
@@ -209,14 +291,9 @@ Result<void> read_parts(const Placement& p, uint8_t* region, cudaStream_t s, Loa
         size_t r_end = r;
         while (r_end < p.runs.size() && p.runs[r_end].file == fi) ++r_end;
         const std::string path = p.paths[fi].string();
-        int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-        const bool direct = fd >= 0;
-        if (!direct) fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) return fail("cannot open {}", path);
-        struct Fd {
-            int fd;
-            ~Fd() { ::close(fd); }
-        } guard{fd};
+        PartFile file;
+        if (!file.open(p.paths[fi])) return fail("cannot open {}", path);
+        uint8_t head[kHeader];   // of the matrix being read: it may lie across two chunks
         // chunks of the file that hold a run, in order
         size_t cur = r;
         uint64_t pos = p.runs[r].src / kSector * kSector;
@@ -226,11 +303,11 @@ Result<void> read_parts(const Placement& p, uint8_t* region, cudaStream_t s, Loa
             uint8_t* b = ring.buf[slot];
             uint64_t got = 0;
             while (got < kChunk) {
-                const ssize_t n = ::pread(fd, b + got, kChunk - got, static_cast<off_t>(pos + got));
-                if (n < 0) return fail("read {} at {}: {}", path, pos + got, std::strerror(errno));
+                const int64_t n = file.read(pos + got, b + got, kChunk - got);
+                if (n < 0) return fail("read {} at {}: {}", path, pos + got, file.error());
                 if (n == 0) break;
                 got += static_cast<uint64_t>(n);
-                if (direct && got % kSector) break;   // the file's end
+                if (file.direct() && got % kSector) break;   // the file's end
             }
             out.read_bytes += got;
             const uint64_t end = pos + got;
@@ -239,13 +316,19 @@ Result<void> read_parts(const Placement& p, uint8_t* region, cudaStream_t s, Loa
                 const Placement::Run& u = p.runs[i];
                 const uint64_t a = std::max(u.src, pos), z = std::min(u.src + u.bytes, end);
                 if (a >= z) continue;
+                if (u.rows && a < u.src + kHeader) {
+                    const uint64_t he = std::min(z, u.src + kHeader);
+                    std::memcpy(head + (a - u.src), b + (a - pos), he - a);
+                    if (he == u.src + kHeader)
+                        if (auto ok = check_header(head, u, path); !ok) return std::unexpected(ok.error());
+                }
                 if (cudaMemcpyAsync(region + u.dst + (a - u.src), b + (a - pos), z - a, cudaMemcpyHostToDevice, s) != cudaSuccess)
                     return fail("hVQ load: copy of {} failed", path);
             }
             if (cudaEventRecord(ring.ev[slot], s) != cudaSuccess) return fail("hVQ load: event");
             while (cur < r_end && p.runs[cur].src + p.runs[cur].bytes <= end) ++cur;
             if (got < kChunk && cur < r_end) return fail("{} ends at {}, a tensor needs {}", path, end, p.runs[cur].src + p.runs[cur].bytes);
-            if (!direct) ::posix_fadvise(fd, static_cast<off_t>(pos), static_cast<off_t>(got), POSIX_FADV_DONTNEED);
+            if (!file.direct()) file.drop(pos, got);
             pos = end;
             slot = (slot + 1) % kRing;
         }

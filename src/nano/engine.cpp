@@ -217,8 +217,9 @@ public:
         while (b + 1 < kBins && p >= kEdge[static_cast<size_t>(b + 1)]) ++b;
         return b;
     }
-    double a(int j, float p) const { return acc_[j][bin(p)] / tot_[j][bin(p)]; }
-    double ahead(int j, float prev) const { return nacc_[j][bin(prev)] / ntot_[j][bin(prev)]; }
+    // drafts past the third (--mtp 4, 5) are judged by the third's row
+    double a(int j, float p) const { return acc_[row(j)][bin(p)] / tot_[row(j)][bin(p)]; }
+    double ahead(int j, float prev) const { return nacc_[row(j)][bin(prev)] / ntot_[row(j)][bin(prev)]; }
     // A window's `fed` drafts with probabilities p, the first `kept` of them kept (the drafts after a refused one were
     // never checked).
     void learn(const float* p, int fed, int kept) {
@@ -230,6 +231,7 @@ public:
     }
 
 private:
+    static int row(int j) { return j < kDepth ? j : kDepth - 1; }
     static void add(double& a, double& t, double ok) {
         a += ok, t += 1;
         if (t > kCap) a *= 0.5, t *= 0.5;
