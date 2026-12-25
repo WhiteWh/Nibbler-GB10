@@ -194,7 +194,7 @@ git clone --single-branch -b qwen3.8-flash-next https://github.com/WhiteWh/Nibbl
 cd nibbler-qwen38 && NIBBLER_CMAKE_ARGS=-DNIBBLER_MODEL_FLASH_NEXT=ON bash build.sh fn all
 
 build/fn/bin/nibbler --model-dir <Qwen3.8-Flash-Next-NVFP4> --drafter-dir <Qwen3.8-Flash-Next-DFlash2> \
-    --w4-file <flash-next-w4>/dense-nvfp4.safetensors --slots 3 --ctx 524288 --kv-gib 21 --snapshots 8 --image-cache-mib 128
+    --w4-file <flash-next-w4>/dense-nvfp4.safetensors --slots 3 --ctx 524288 --kv-gib 21 --snapshots 8 --image-cache-mib 128 --port 8085
 ```
 
 The side file for `--w4-file` is made with `tools/w4cal`. How, and what happens without it:
@@ -211,7 +211,7 @@ cd nibbler-nano && bash build.sh nano all
 
 build/nano/bin/nibbler --models <NemoChonk-Nano-95B-A7B-Preview> --slots 6 --ctx 524288 --trunk8 --head8 --head-screen \
     --prompt-a8 2 --prompt-moe4 --kv8 --moe-sparse --mtp 2 --mtp-hot 32768 --copy 32 \
-    --copy-wide 128 --snapshots 5 --prompt-budget 1024
+    --copy-wide 128 --snapshots 5 --prompt-budget 1024 --port 8085
 ```
 
 ### Mistral 5 Flash 422B-A24B
@@ -222,7 +222,7 @@ cd nibbler-flash && NIBBLER_CMAKE_ARGS=-DNIBBLER_FLASH=ON bash build.sh flash al
 
 build/flash/bin/nibbler --models <trunk> --vq <NemoChonk-Flash-422B-A24B-Preview-VQ-GGUF> --vq-r13 \
     --trunk8 --head8 --trunk4 gdp,dsa,dense,shared,mtp --kv8 --mtp 5 --mtp-hot 32768 --head-screen \
-    --prompt-moe8 --prompt-t4x2 --prompt-chunk 4096 --copy 16 --slots 3 --ctx 460800 --keep-free-gib 3
+    --prompt-moe8 --prompt-t4x2 --prompt-chunk 4096 --copy 16 --slots 3 --ctx 460800 --keep-free-gib 3 --port 8085
 ```
 
 `<trunk>` is the release without its experts. This fetches only that part, 37 of 258 GB:
