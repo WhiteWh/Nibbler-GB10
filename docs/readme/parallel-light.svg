@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 400" width="860" height="400" role="img" aria-label="Several requests at once" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<text x="0" y="20" fill="#191919" font-size="17" font-weight="600" text-anchor="start">Several requests at once</text>
+<text x="0" y="42" fill="#666666" font-size="13" font-weight="400" text-anchor="start">tokens per second, all requests together</text>
+<path d="M44 350.0H660" stroke="#e7e7e7"/>
+<text x="34" y="354" fill="#666666" font-size="12" font-weight="400" text-anchor="end">0</text>
+<path d="M44 256.7H660" stroke="#e7e7e7"/>
+<text x="34" y="260.667" fill="#666666" font-size="12" font-weight="400" text-anchor="end">200</text>
+<path d="M44 163.3H660" stroke="#e7e7e7"/>
+<text x="34" y="167.333" fill="#666666" font-size="12" font-weight="400" text-anchor="end">400</text>
+<path d="M44 70.0H660" stroke="#e7e7e7"/>
+<text x="34" y="74" fill="#666666" font-size="12" font-weight="400" text-anchor="end">600</text>
+<text x="44" y="372" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">1</text>
+<text x="132" y="372" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">2</text>
+<text x="220" y="372" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">3</text>
+<text x="308" y="372" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">4</text>
+<text x="396" y="372" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">5</text>
+<text x="484" y="372" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">6</text>
+<text x="572" y="372" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">7</text>
+<text x="660" y="372" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">8</text>
+<text x="352" y="392" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">requests at once</text>
+<path d="M44.0 243.1L132.0 168.5L308.0 142.3L660.0 105.0" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="44.0" cy="243.1" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="132.0" cy="168.5" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="308.0" cy="142.3" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="660.0" cy="105.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="672" y="110" fill="#191919" font-size="14" font-weight="600" text-anchor="start">525</text>
+<text x="703" y="110" fill="#666666" font-size="13" font-weight="400" text-anchor="start">Qwen4-35B-A3B</text>
+<path d="M44.0 310.3L220.0 270.7L308.0 242.7L484.0 232.9" fill="none" stroke="#00b894" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="44.0" cy="310.3" r="5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="220.0" cy="270.7" r="5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="308.0" cy="242.7" r="5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="484.0" cy="232.9" r="5" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<text x="496" y="237.867" fill="#191919" font-size="14" font-weight="600" text-anchor="start">251</text>
+<text x="527" y="237.867" fill="#666666" font-size="13" font-weight="400" text-anchor="start">Mistral 5 Nano 95B</text>
+<path d="M44.0 312.7L132.0 308.0L220.0 291.2" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="44.0" cy="312.7" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="132.0" cy="308.0" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="220.0" cy="291.2" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="232" y="296.2" fill="#191919" font-size="14" font-weight="600" text-anchor="start">126</text>
+<text x="263" y="296.2" fill="#666666" font-size="13" font-weight="400" text-anchor="start">Qwen3.8-Flash-Next</text>
+<path d="M44.0 329.0L220.0 307.5" fill="none" stroke="#f2a600" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="44.0" cy="329.0" r="5" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="220.0" cy="307.5" r="5" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<text x="232" y="318.533" fill="#191919" font-size="14" font-weight="600" text-anchor="start">91</text>
+<text x="254" y="318.533" fill="#666666" font-size="13" font-weight="400" text-anchor="start">Mistral 5 Flash 422B</text>
+</svg>

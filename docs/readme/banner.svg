@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 330" width="1200" height="330" role="img" aria-label="Nibbler-GB10: four large language models, each on one NVIDIA DGX Spark. Qwen4-35B-A3B 198-228 tok/s; Qwen3.8-Flash-Next 57-130 tok/s; Mistral 5 Nano 95B 84-95 tok/s; Mistral 5 Flash 422B 45 tok/s" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<rect width="1200" height="330" rx="14" fill="#0d1117"/>
+<rect x=".5" y=".5" width="1199" height="329" rx="13.5" fill="none" stroke="#30363d"/>
+<rect x="1000" y="48" width="30" height="22" rx="5" fill="#338ced" opacity="1"/>
+<rect x="1000" y="78" width="30" height="22" rx="5" fill="#338ced" opacity="1"/>
+<rect x="1000" y="108" width="30" height="22" rx="5" fill="#338ced" opacity="0.22"/>
+<rect x="1000" y="138" width="30" height="22" rx="5" fill="#338ced" opacity="1"/>
+<rect x="1038" y="48" width="30" height="22" rx="5" fill="#e76624" opacity="0.22"/>
+<rect x="1038" y="78" width="30" height="22" rx="5" fill="#e76624" opacity="1"/>
+<rect x="1038" y="108" width="30" height="22" rx="5" fill="#e76624" opacity="1"/>
+<rect x="1038" y="138" width="30" height="22" rx="5" fill="#e76624" opacity="0.22"/>
+<rect x="1076" y="48" width="30" height="22" rx="5" fill="#00a888" opacity="1"/>
+<rect x="1076" y="78" width="30" height="22" rx="5" fill="#00a888" opacity="0.22"/>
+<rect x="1076" y="108" width="30" height="22" rx="5" fill="#00a888" opacity="1"/>
+<rect x="1076" y="138" width="30" height="22" rx="5" fill="#00a888" opacity="1"/>
+<rect x="1114" y="48" width="30" height="22" rx="5" fill="#d28e05" opacity="0.22"/>
+<rect x="1114" y="78" width="30" height="22" rx="5" fill="#d28e05" opacity="1"/>
+<rect x="1114" y="108" width="30" height="22" rx="5" fill="#d28e05" opacity="0.22"/>
+<rect x="1114" y="138" width="30" height="22" rx="5" fill="#d28e05" opacity="1"/>
+<text x="48" y="98" fill="#f0f3f6" font-size="58" font-weight="700" text-anchor="start">Nibbler-GB10</text>
+<text x="50" y="138" fill="#f0f3f6" font-size="23" font-weight="400" text-anchor="start">Four large language models, each on one NVIDIA DGX Spark</text>
+<text x="50" y="168" fill="#9aa4af" font-size="17" font-weight="400" text-anchor="start">C++ and CUDA, written for the chip · OpenAI and Anthropic APIs · MIT</text>
+<rect x="48" y="204" width="264" height="96" rx="10" fill="#161b22" stroke="#30363d"/>
+<rect x="64" y="222" width="10" height="10" rx="3" fill="#338ced"/>
+<text x="82" y="232" fill="#f0f3f6" font-size="16" font-weight="600" text-anchor="start">Qwen4-35B-A3B</text>
+<text x="64" y="254" fill="#9aa4af" font-size="14" font-weight="400" text-anchor="start">35B · 3B active</text>
+<text x="64" y="283" fill="#f0f3f6" font-size="22" font-weight="700" text-anchor="start">198-228 tok/s</text>
+<rect x="328" y="204" width="264" height="96" rx="10" fill="#161b22" stroke="#30363d"/>
+<rect x="344" y="222" width="10" height="10" rx="3" fill="#e76624"/>
+<text x="362" y="232" fill="#f0f3f6" font-size="16" font-weight="600" text-anchor="start">Qwen3.8-Flash-Next</text>
+<text x="344" y="254" fill="#9aa4af" font-size="14" font-weight="400" text-anchor="start">125B · 6B active</text>
+<text x="344" y="283" fill="#f0f3f6" font-size="22" font-weight="700" text-anchor="start">57-130 tok/s</text>
+<rect x="608" y="204" width="264" height="96" rx="10" fill="#161b22" stroke="#30363d"/>
+<rect x="624" y="222" width="10" height="10" rx="3" fill="#00a888"/>
+<text x="642" y="232" fill="#f0f3f6" font-size="16" font-weight="600" text-anchor="start">Mistral 5 Nano 95B</text>
+<text x="624" y="254" fill="#9aa4af" font-size="14" font-weight="400" text-anchor="start">95B · 7B active</text>
+<text x="624" y="283" fill="#f0f3f6" font-size="22" font-weight="700" text-anchor="start">84-95 tok/s</text>
+<rect x="888" y="204" width="264" height="96" rx="10" fill="#161b22" stroke="#30363d"/>
+<rect x="904" y="222" width="10" height="10" rx="3" fill="#d28e05"/>
+<text x="922" y="232" fill="#f0f3f6" font-size="16" font-weight="600" text-anchor="start">Mistral 5 Flash 422B</text>
+<text x="904" y="254" fill="#9aa4af" font-size="14" font-weight="400" text-anchor="start">422B · 24B active</text>
+<text x="904" y="283" fill="#f0f3f6" font-size="22" font-weight="700" text-anchor="start">45 tok/s</text>
+</svg>

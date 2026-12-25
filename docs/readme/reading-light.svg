@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 322" width="860" height="322" role="img" aria-label="Reading the prompt" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<text x="0" y="20" fill="#191919" font-size="17" font-weight="600" text-anchor="start">Reading the prompt</text>
+<text x="0" y="42" fill="#666666" font-size="13" font-weight="400" text-anchor="start">tokens per second; the length of the prompt is under each model</text>
+<path d="M330.0 70V296" stroke="#e7e7e7"/>
+<text x="330" y="314" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">0</text>
+<path d="M461.4 70V296" stroke="#e7e7e7"/>
+<text x="461.429" y="314" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">2,000</text>
+<path d="M592.9 70V296" stroke="#e7e7e7"/>
+<text x="592.857" y="314" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">4,000</text>
+<path d="M724.3 70V296" stroke="#e7e7e7"/>
+<text x="724.286" y="314" fill="#666666" font-size="12" font-weight="400" text-anchor="middle">6,000</text>
+<text x="0" y="92" fill="#191919" font-size="14" font-weight="600" text-anchor="start">Qwen4-35B-A3B</text>
+<text x="0" y="110" fill="#666666" font-size="12" font-weight="400" text-anchor="start">128K tokens</text>
+<path d="M330.0 84H742.1a4 4 0 0 1 4 4V98a4 4 0 0 1 -4 4H330.0Z" fill="#257de0"/>
+<text x="754.103" y="98" fill="#191919" font-size="14" font-weight="600" text-anchor="start">6,332</text>
+<text x="0" y="144" fill="#191919" font-size="14" font-weight="600" text-anchor="start">Qwen3.8-Flash-Next</text>
+<text x="0" y="162" fill="#666666" font-size="12" font-weight="400" text-anchor="start">about 500K tokens</text>
+<path d="M330.0 136H457.4a4 4 0 0 1 4 4V150a4 4 0 0 1 -4 4H330.0Z" fill="#f47230"/>
+<text x="469.429" y="150" fill="#191919" font-size="14" font-weight="600" text-anchor="start">about 2,000</text>
+<text x="0" y="196" fill="#191919" font-size="14" font-weight="600" text-anchor="start">Mistral 5 Nano 95B</text>
+<text x="0" y="214" fill="#666666" font-size="12" font-weight="400" text-anchor="start">32K tokens</text>
+<path d="M330.0 188H687.4a4 4 0 0 1 4 4V202a4 4 0 0 1 -4 4H330.0Z" fill="#00b894"/>
+<text x="699.429" y="202" fill="#191919" font-size="14" font-weight="600" text-anchor="start">5,500</text>
+<text x="0" y="248" fill="#191919" font-size="14" font-weight="600" text-anchor="start">Mistral 5 Flash 422B</text>
+<text x="0" y="266" fill="#666666" font-size="12" font-weight="400" text-anchor="start">48K tokens</text>
+<path d="M330.0 240H435.4a4 4 0 0 1 4 4V254a4 4 0 0 1 -4 4H330.0Z" fill="#f2a600"/>
+<text x="447.414" y="254" fill="#191919" font-size="14" font-weight="600" text-anchor="start">1,665</text>
+</svg>

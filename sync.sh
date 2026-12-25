@@ -18,5 +18,9 @@ check() {   # branch, remote, url
     fi
 }
 
-check qwen3.8-flash-next upstream-qwen    https://github.com/HelgeMagnusKeck/Nibbler.git
-check mistral-5-flash    upstream-mistral https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano.git
+qwen=https://github.com/HelgeMagnusKeck/Nibbler.git
+mistral=https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano.git
+check qwen4-35b          upstream-qwen    $qwen
+check qwen3.8-flash-next upstream-qwen    $qwen
+check mistral-5-nano     upstream-mistral $mistral
+check mistral-5-flash    upstream-mistral $mistral
