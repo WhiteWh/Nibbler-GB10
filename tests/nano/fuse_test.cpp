@@ -213,8 +213,10 @@ int run(int argc, char** argv) {
                 "%d launches (3 kinds of logits x 1..264 rows x without and with the rounding), ticket back at 0\n", checks);
 
     // ---- lever 3: combine with the parts' sum
+    // Not for Flash: its experts have no w2 form (the engine refuses moe_sparse there), and the kernel is Nano's width
     int cchecks = 0;
     for (int n : rows_list) {
+        if (profile::kFlash) break;
         const int P = n * kExpertsPerToken;
         std::vector<float> hp(static_cast<size_t>(P) * 8 * kLatent);
         for (float& v : hp) v = rng.uni() < 0.3 ? 0.f : static_cast<float>(0.02 * rng.gauss() * (rng.uni() < 0.05 ? 30.0 : 1.0));
@@ -277,6 +279,7 @@ int run(int argc, char** argv) {
                 CK(cudaMemset(o01, 0, obytes));
                 CK(cudaMemset(o10, 0xff, obytes));
                 CK(cudaMemset(o11, 0xff, obytes));
+                CK(cudaDeviceSynchronize());   // the fills run in the null stream, the kernels in s, which does not wait for it
                 const float* b = mode == 1 ? u2 : nullptr;
                 k::rw_cluster_rows(0);
                 if (mode == 2) CK(k::reads(R0, n, qa, nr, s));
