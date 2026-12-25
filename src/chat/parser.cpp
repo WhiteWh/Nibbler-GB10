@@ -1,12 +1,14 @@
 // parser.cpp - Mistral 5 Nano's reply, token by token, into reasoning, answer and tool-call events: the state machine
 // of docs/nano/11-chat.md 6.2 on the marker ids, white space held back so that the streamed pieces join to the final
-// values of 6.3, a call's arguments cut after their first complete JSON value, and calls to names the request could
-// not mean given back as the model's text. Linear in the reply's bytes.
+// values of 6.3, a call's arguments cut after their first complete JSON value or, when a misplaced backslash broke them,
+// mended at the call's end (mend.h), and calls to names the request could not mean given back as the model's text.
+// Linear in the reply's bytes.
 #include "src/chat/parser.h"
 
 #include <algorithm>
 #include <cstring>
 
+#include "src/chat/mend.h"
 #include "src/chat/pytext.h"
 
 namespace fp4::chat {
@@ -45,6 +47,14 @@ size_t scalar_end(std::string_view s) {
     return std::max(i, int_end);
 }
 
+// Whether the quote whose backslash is at `at` stands behind text, as one that ends it does: not behind a space, a digit
+// (inches), what opens or joins things in code, or a letter alone (the f of f"...", the R of R"(...)").
+bool behind_text(std::string_view s, size_t at) {
+    const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+    if (std::string_view(" ([{<=,:+'`\"\\0123456789").find(s[at - 1]) != std::string_view::npos) return false;
+    return !letter(s[at - 1]) || letter(s[at - 2]) || (s[at - 2] >= '0' && s[at - 2] <= '9') || s[at - 2] == '\\';
+}
+
 }  // namespace
 
 struct Parser::Impl {
@@ -52,9 +62,17 @@ struct Parser::Impl {
 
     enum class State : uint8_t { content, reasoning, name, args, ended };
     // Where the open call's arguments are: before their first character, inside a value that starts with { [ or "
-    // (tracked), after a value that turned out not to be JSON (raw text), inside a number or literal (held whole),
-    // or done (the value is complete and was sent with tool_end; the rest is dropped).
-    enum class Phase : uint8_t { lead, value, raw, scalar, done };
+    // (tracked), after a value that turned out not to be JSON (raw text), behind a quote that cannot be right (mend:
+    // the rest waits for the call's end), inside a number or literal (held whole), or done (the value is complete and
+    // was sent with tool_end; the rest is dropped).
+    enum class Phase : uint8_t { lead, value, raw, mend, scalar, done };
+
+    // What the text at hold_at waits for (nothing from there on is sent): the text behind a member's string (, or } if
+    // its quote was right) or behind a key with an escaped quote in it (a colon); inside a string, behind an escaped
+    // quote that opens a pair, a comma and then the string's own quote, or the } of the call's end, where the string may
+    // have been meant to end at the escaped one; inside a key, its end. JSON as it should be never gets past these.
+    enum class Wait : uint8_t { none, value_end, key_end, escaped, escaped_comma, escaped_brace, key };
+    enum class String : uint8_t { other, key, member };   // other: the call is not to be mended, or an array's string
 
     struct Raw {
         EventKind kind;
@@ -93,6 +111,13 @@ struct Parser::Impl {
     size_t solid = 0;           // end of the last character of args that is not white space
     uint32_t depth = 0;
     bool in_string = false, escape = false;
+    const json::Value* parameters = nullptr;   // the called tool's, if they name its parameters: the call can be mended
+    uint64_t objects = 0;       // the open objects (1) and arrays (0), the innermost lowest
+    char before = 0;            // the last character outside strings that is not white space
+    String string = String::other;
+    bool odd = false;           // an odd number of escaped quotes so far in the member's string
+    Wait wait = Wait::none;
+    size_t hold_at = std::string::npos;
     json::Document doc;
     std::string tmp;
 
@@ -206,7 +231,12 @@ struct Parser::Impl {
         phase = Phase::lead;
         scanned = begin = sent = solid = 0;
         depth = 0;
-        in_string = escape = false;
+        in_string = escape = odd = false;
+        parameters = nullptr;
+        objects = 0;
+        before = 0;
+        string = String::other;
+        release();
     }
 
     // The name is complete (at [ARGS], given as `opener`; at a `{` without it; at the end): the call starts, or it is
@@ -221,6 +251,12 @@ struct Parser::Impl {
         event(EventKind::tool_start, name);
         started = true;
         state = State::args;
+        for (const ToolSpec& t : tools) {
+            if (t.name != name) continue;
+            const json::Value& p = t.function["parameters"];
+            if (lists_parameters(p)) parameters = &p;
+            break;
+        }
     }
 
     // A call that is none: the text the model wrote, and the reply back where it was before the [TOOL_CALLS] (what
@@ -242,8 +278,53 @@ struct Parser::Impl {
         sent = std::max(sent, upto);
     }
 
+    // ---- quotes that may need a mend: where the text stops being sent ----
+
+    void hold(Wait w, size_t at) {
+        wait = w;
+        hold_at = at;
+    }
+    void release() { hold(Wait::none, std::string::npos); }
+
+    void string_opens() {
+        string = before == ':'                                             ? String::member
+                 : (objects & 1) != 0 && (before == '{' || before == ',') ? String::key
+                                                                           : String::other;
+        odd = false;
+    }
+    // The string's closing quote is at `at`. Behind `\", ` it may be the opening one of a key.
+    void string_closes(size_t at) {
+        if (string == String::member) hold(Wait::value_end, wait == Wait::escaped_comma ? hold_at : at);
+        else if (wait == Wait::key) wait = Wait::key_end;
+    }
+    // An escaped quote, its backslash at `at`. Only one that would open a pair can be the string's end with a backslash
+    // too much (mend.cpp), and it stands behind text: the quotes of ordinary text are hardly ever held back.
+    void string_escapes(size_t at) {
+        if (string == String::key) {
+            if (wait == Wait::none) hold(Wait::key, at);
+        } else if (string == String::member) {
+            odd = !odd;
+            if (odd && behind_text(args, at)) hold(Wait::escaped, at);
+            else release();
+        }
+    }
+    // Any other character inside a string while something waits.
+    void string_goes_on(char c) {
+        if (wait == Wait::key || c == ' ' || c == '\n' || c == '\r' || c == '\t') return;
+        if (wait == Wait::escaped && c == ',') wait = Wait::escaped_comma;
+        else if ((wait == Wait::escaped || wait == Wait::escaped_brace) && (c == '}' || c == ']')) wait = Wait::escaped_brace;
+        else release();
+    }
+    // A character outside strings that is not white space; false: the quote before it cannot be right.
+    bool after_string(char c) {
+        const bool right = wait == Wait::value_end ? c == ',' || c == '}' : c == ':';
+        if (right) release();
+        return right;
+    }
+
     // Moves the tracker over the new argument text and sends what is certain: everything up to the last character
-    // that is not white space (inside a value white space is followed by more of it, after it the end is stripped).
+    // that is not white space (inside a value white space is followed by more of it, after it the end is stripped), and
+    // nothing from hold_at on.
     // `t` holds whole characters (Utf8Stream), so stripping it alone finds that end without rescanning a long run of
     // white space at every token.
     void args_text(std::string_view t) {
@@ -271,24 +352,45 @@ struct Parser::Impl {
             if (phase == Phase::value) {
                 const char c = args[scanned++];
                 if (in_string) {
-                    if (escape) escape = false;
-                    else if (c == '\\') escape = true;
-                    else if (c == '"') in_string = false;
+                    if (escape) {
+                        escape = false;
+                        if (c == '"' && string != String::other) string_escapes(scanned - 2);
+                    } else if (c == '\\') {
+                        escape = true;
+                        if (wait != Wait::none && wait != Wait::key) release();
+                    } else if (c == '"') {
+                        in_string = false;
+                        if (string != String::other) string_closes(scanned - 1);
+                    } else if (wait != Wait::none) {
+                        string_goes_on(c);
+                    }
                     if (in_string || depth > 0) continue;
-                } else if (c == '"') {
-                    in_string = true;
-                    continue;
-                } else if (c == '{' || c == '[') {
-                    ++depth;
-                    continue;
-                } else if (c == '}' || c == ']') {
+                } else {
+                    if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+                    if (wait != Wait::none && !after_string(c)) {
+                        phase = Phase::mend;
+                        continue;
+                    }
+                    if (c == '"') {
+                        in_string = true;
+                        if (parameters != nullptr) string_opens();
+                        before = c;
+                        continue;
+                    }
+                    before = c;
+                    if (c == '{' || c == '[') {
+                        ++depth;
+                        objects = objects << 1 | static_cast<uint64_t>(c == '{');
+                        if (depth == 64) parameters = nullptr, string = String::other;   // objects is full
+                        continue;
+                    }
+                    if (c != '}' && c != ']') continue;
+                    objects >>= 1;
                     if (depth > 1) {
                         --depth;
                         continue;
                     }
                     depth = 0;
-                } else {
-                    continue;
                 }
                 // the first value is complete if it is JSON; if not, no longer text is either
                 const std::string_view value = std::string_view(args).substr(begin, scanned - begin);
@@ -300,9 +402,10 @@ struct Parser::Impl {
                 phase = Phase::raw;
                 continue;
             }
-            scanned = args.size();   // raw or scalar: nothing to track
+            scanned = args.size();   // raw, mend or scalar: nothing to track
         }
-        if (phase == Phase::value || phase == Phase::raw) send_args(solid);
+        if (phase == Phase::value || phase == Phase::raw) send_args(std::min(solid, hold_at));
+        else if (phase == Phase::mend) send_args(hold_at);
     }
 
     // The call's tool_end; `value` is the final arguments text (already sent in pieces, unless said otherwise).
@@ -343,8 +446,15 @@ struct Parser::Impl {
             finish_call(tmp, complete);
             return;
         }
-        // an unfinished value or text that is no JSON: the stripped text, all of it sent by now
-        tmp.assign(rest);
+        // An unfinished value or text that is no JSON. A quote in it that cannot be right may be mended, if the model
+        // ended the call itself and the mended text goes on from what was sent. Else the stripped text, as written.
+        if (complete && wait != Wait::none && mend_quotes(rest, *parameters, tmp) &&
+            std::string_view(tmp).starts_with(rest.substr(0, sent - begin))) {
+            event(EventKind::tool_args, std::string_view(tmp).substr(sent - begin));
+        } else {
+            send_args(solid);
+            tmp.assign(rest);
+        }
         finish_call(tmp, complete);
     }
 

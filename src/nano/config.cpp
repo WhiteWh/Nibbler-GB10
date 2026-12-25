@@ -136,9 +136,10 @@ Result<Config> load_config(const std::filesystem::path& params_json) {
     if (bias_space != (profile::kRouterBiasOnLogits ? "logit" : "score"))
         return fail("params.json: moe.router_bias_space is {}, this engine is built for {}", bias_space,
                     profile::kRouterBiasOnLogits ? "logit" : "score");
-    if (profile::kFlash && decay_floor != double(profile::kGdpLogDecayFloor))
-        return fail("params.json: gdp.decay.lower_bound is {}, this engine is built for {}", decay_floor,
-                    profile::kGdpLogDecayFloor);
+    if constexpr (profile::kFlash)
+        if (decay_floor != double(profile::kGdpLogDecayFloor))
+            return fail("params.json: gdp.decay.lower_bound is {}, this engine is built for {}", decay_floor,
+                        profile::kGdpLogDecayFloor);
 
     // Blocks: M or * opens a block, E or - is the FFN of the block before it (V/pat, 00 section 3).
     if (static_cast<int>(c.pattern.size()) != c.n_layers)

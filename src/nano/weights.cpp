@@ -527,14 +527,14 @@ Result<Plan> make_plan(const std::filesystem::path& dir, const PlanOptions& o) {
             // written for the model with its MTP head; without the head the last layer is not used
             const size_t full = static_cast<size_t>(p.moe_layers + 1) * kExperts;
             if (all.size() != full || p.moe_first != 0) return fail("{}: {} bytes, expected {} (every MoE layer and the MTP head's)", o.vq_hot.string(), all.size(), full);
-            for (const char c : all)
-                if (c != 0 && c != 1) return fail("{}: a mark is neither 0 nor 1", o.vq_hot.string());
+            for (const char mark : all)
+                if (mark != 0 && mark != 1) return fail("{}: a mark is neither 0 nor 1", o.vq_hot.string());
             for (size_t li = 0; li < parts.size(); ++li) {
                 const auto at = all.begin() + static_cast<std::ptrdiff_t>(li * kExperts);
                 hot.emplace_back(at, at + kExperts);
             }
             uint64_t h = 1469598103934665603ull;   // FNV-1a of the marks: held weights must be the same choice (hold.h)
-            for (const char c : all) h = (h ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+            for (const char mark : all) h = (h ^ static_cast<unsigned char>(mark)) * 1099511628211ull;
             p.hot_key = std::format("|hot {:016x}", h);
         }
         auto vp = vq::place(o.vq_dir, parts, o.vq_residual, hot.empty() ? nullptr : &hot);

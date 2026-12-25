@@ -36,5 +36,6 @@ which the two models differ. The kernels are compiled for one model, and `config
 
 - Nearly all of a DGX Spark's memory is in use, so Flash runs with `--vq-r13`, `--trunk8 --head8` and `--trunk4`.
 - `--moe-sparse`, `--prompt-moe4`, `--experts-host-gib` and `--prompt-a8` are for Nano and refused here.
-- Built and run on Linux (DGX Spark) only. Windows is not tested.
-- The reading and writing speeds are in the pull request that added this.
+- Built and run on Linux (DGX Spark) only. Windows is not tested; the host files compile there.
+- `--kv-disk-dir` (conversations kept across a restart) is not tested with Flash.
+- The reading and writing speeds are on this repository's [front page](https://github.com/WhiteWh/Nibbler-GB10).
