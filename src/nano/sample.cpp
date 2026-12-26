@@ -128,15 +128,6 @@ size_t Sampler::shape(float m, const SampleParams& p, double sum_all, double& to
     }
     if (p.min_p > 0.0f)
         while (keep > 1 && c_[keep - 1].first < p.min_p * c_[0].first) --keep;
-    if (p.noise) {
-        size_t at = 0;
-        double best = -INFINITY;
-        for (size_t i = 0; i < keep; ++i) {
-            const double x = std::log(static_cast<double>(c_[i].first)) + gumbel(p.seed, position, c_[i].second);
-            if (x > best) best = x, at = i;
-        }
-        return c_[at].second;
-    }
     tot = 0;
     for (size_t i = 0; i < keep; ++i) tot += c_[i].first;
     return keep;
@@ -163,6 +154,15 @@ int32_t Sampler::draw(float m, const SampleParams& p, uint32_t position, double 
             if (v < 0) break;
         }
         return id;
+    }
+    if (p.noise) {
+        size_t at = 0;
+        double best = -INFINITY;
+        for (size_t i = 0; i < keep; ++i) {
+            const double x = std::log(static_cast<double>(c_[i].first)) + gumbel(p.seed, position, c_[i].second);
+            if (x > best) best = x, at = i;
+        }
+        return c_[at].second;
     }
     double u = uniform(p.seed, position) * tot;
     for (size_t i = 0; i < keep; ++i) {
