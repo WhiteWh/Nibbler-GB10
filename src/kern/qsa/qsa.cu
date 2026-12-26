@@ -1031,7 +1031,7 @@ __device__ __forceinline__ void cell_offsets(long long* off, const Layer& L, con
         const int p = cell(tid < n ? tid : 0);
         off[tid] = p == leaf_pos ? (long long)(L.leaf_kv - L.pool) + (long long)leaf_row * kLeafCell + (long long)j * kCellBytes
                                  : (long long)pages[p >> 8] * kPageBytes + (long long)L.layer * kLayerBytes +
-                                       ((long long)kv_head(j) * kPageTokens + (p & (kPageTokens - 1))) * kCellBytes;
+                                       ((long long)j * kPageTokens + (p & (kPageTokens - 1))) * kCellBytes;
     }
 }
 // Loads K (kind 0) and/or V (kind 1) of the chunk from the offsets (one 512-byte row per 32 threads, coalesced);
@@ -1056,7 +1056,7 @@ __device__ __forceinline__ void cell_offsets8(long long* off, long long* eo, con
         const bool leaf = p == leaf_pos;
         const long long base = leaf ? (long long)(L.leaf_kv - L.pool)
                                     : (long long)pages[p >> 8] * (long long)kPageBytes8 + (long long)L.layer * kLayerBytes8;
-        const long long ci = leaf ? 2 * leaf_row + j : (long long)kv_head(j) * kPageTokens + (p & (kPageTokens - 1));
+        const long long ci = leaf ? 2 * leaf_row + j : (long long)j * kPageTokens + (p & (kPageTokens - 1));
         off[tid] = base + ci * (long long)kCell8;
         eo[tid] = base + (long long)kLayerKe8 + ci * kKv8Exps;
     }
