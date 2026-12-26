@@ -68,6 +68,8 @@
 #                     lever 60's trace of every row's choices (tools/nano/expert_cache_sim.py)
 #   nano_expert_cache_test  lever 60: the expert cache's look and copy (synthetic experts, no model) checked after every
 #                     look; what they cost
+#   nano_graph_update_test  cudaGraphExecUpdate with changing cluster sizes, under forward.cpp's rule (no model);
+#                     --plain: what this driver does without it
 find_package(CUDAToolkit REQUIRED)
 add_executable(nano_vq_check vq_check.cpp)
 target_link_libraries(nano_vq_check PRIVATE fp4_nano)
@@ -75,6 +77,8 @@ add_executable(nano_vq_moe vq_moe_check.cpp)
 target_link_libraries(nano_vq_moe PRIVATE fp4_nano)
 add_executable(nano_vq_bench vq_moe_bench.cu)
 target_link_libraries(nano_vq_bench PRIVATE fp4_nano)
+add_executable(nano_graph_update_test graph_update_tests.cu)
+target_link_libraries(nano_graph_update_test PRIVATE fp4_nano)
 # nano_head_reduced <head.bf16> <basis> <h.bin ...>: the reduced head screen against the whole K8 head on hidden rows of the
 # model (nano_run --dump-h): lost ids, a row alone = the row in a batch, the time beside the exact screen's
 add_executable(nano_head_reduced head_reduced_check.cpp)
