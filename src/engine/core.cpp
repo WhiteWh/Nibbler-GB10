@@ -2377,30 +2377,50 @@ Result<void> Core::Impl::map_ngram(int l, float* scale) {
         auto o = model::TensorIndex::open(e);
         if (!o) return fail("NIBBLER_NGRAM_DIR: {}", o.error().message);
         other = std::move(*o);
-        std::fprintf(stderr, "the n-gram table is read from %s\n", e);
     }
     const model::TensorIndex& idx = other.tensors().empty() ? w->plan().main : other;
-    uint32_t file = UINT32_MAX;
-    uint64_t lo = UINT64_MAX, hi = 0;
+    // The shards may lie in several files (Agent-Venus: 16 of 8 shards): the files are mapped one after another into one
+    // reserved range, so ple_gather keeps one base and one offset per shard.
+    std::vector<uint32_t> files;                   // in the order of the range
+    std::vector<uint64_t> need, base;              // the end of the last shard in the file; the file's place in the range
     [[maybe_unused]] uint64_t off[ple::kShards];   // ple::kSharded builds only (Gather::shard_off)
     for (int k = 0; k < ple::kShards; ++k) {
         const model::TensorInfo* t = idx.find(lname(l, std::format("ple.ple_embedding.ngram_embedding.shard_{}.weight", k)));
         if (!t || t->bytes != ple::kShardRows * ple::kRowBytes) return fail("n-gram shard {} missing or not {} bytes", k, ple::kShardRows * ple::kRowBytes);
-        if (file != UINT32_MAX && t->file != file) return fail("n-gram shards in more than one file");
-        file = t->file, off[k] = t->offset, lo = std::min(lo, t->offset), hi = std::max(hi, t->offset + t->bytes);
         if (t->offset % 2) return fail("n-gram shard {} at an odd file offset", k);
+        const size_t at = static_cast<size_t>(std::find(files.begin(), files.end(), t->file) - files.begin());
+        if (at == files.size()) files.push_back(t->file), need.push_back(0);
+        need[at] = std::max(need[at], t->offset + t->bytes);
     }
-    const std::filesystem::path& path = idx.files()[file];
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return fail("cannot open {}", path.string());
-    const off_t size = ::lseek(fd, 0, SEEK_END);
-    // ple's load_piece reads up to 16 bytes past a row's end when the shard is not 16-byte aligned
-    void* p = size > 0 && static_cast<uint64_t>(size) >= hi + 16 ? ::mmap(nullptr, static_cast<size_t>(size), PROT_READ, MAP_SHARED, fd, 0)
-                                                             : MAP_FAILED;
-    ::close(fd);
-    if (p == MAP_FAILED) return fail("cannot map {}", path.string());
-    ::madvise(p, static_cast<size_t>(size), MADV_RANDOM);
-    ngram_map.p = p, ngram_map.bytes = static_cast<size_t>(size);
+    const uint64_t page = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+    uint64_t range = 0;
+    for (size_t i = 0; i < files.size(); ++i) {
+        std::error_code ec;
+        const uint64_t size = std::filesystem::file_size(idx.files()[files[i]], ec);
+        // ple's load_piece reads up to 16 bytes past a row's end when the shard is not 16-byte aligned; past a file's end
+        // the rest of its last page is zeros, and one more page keeps the read inside the range
+        if (ec || size < need[i]) return fail("cannot read {}", idx.files()[files[i]].string());
+        base.push_back(range), range += (size + page - 1) / page * page + page;
+    }
+    void* p = ::mmap(nullptr, range, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return fail("cannot reserve {} bytes for the n-gram table", range);
+    ngram_map.p = p, ngram_map.bytes = range;
+    for (size_t i = 0; i < files.size(); ++i) {
+        const std::filesystem::path& path = idx.files()[files[i]];
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return fail("cannot open {}", path.string());
+        const uint64_t size = std::filesystem::file_size(path);
+        void* m = ::mmap(static_cast<uint8_t*>(p) + base[i], size, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) return fail("cannot map {}", path.string());
+        ::madvise(m, size, MADV_RANDOM);
+    }
+    for (int k = 0; k < ple::kShards; ++k) {
+        const model::TensorInfo* t = idx.find(lname(l, std::format("ple.ple_embedding.ngram_embedding.shard_{}.weight", k)));
+        off[k] = base[static_cast<size_t>(std::find(files.begin(), files.end(), t->file) - files.begin())] + t->offset;
+    }
+    std::fprintf(stderr, "the n-gram table: %d shards in %zu file(s), %s\n", ple::kShards, files.size(),
+                 idx.files()[files[0]].parent_path().c_str());
     // the scale: one BF16 (Flash-Next) or f32 value, in any of the main files
     const model::TensorInfo* st = idx.find(lname(l, "ple.ple_embedding.ngram_embedding.weight_scale"));
     if (!st || st->ndim > 1 || (st->dtype != model::DType::bf16 && st->dtype != model::DType::f32) ||
