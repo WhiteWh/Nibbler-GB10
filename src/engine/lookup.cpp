@@ -13,19 +13,26 @@ void PromptLookup::clear() {
     side_.clear();
     side_prev_.clear();
     side_ends_.clear();
-    copies_end_ = 0;
+    views_begin_ = copies_end_ = 0;
     behind_side_.clear();
     last_.clear();
     built_.clear();
 }
 
-void PromptLookup::set_side(std::span<const int32_t> side, std::span<const int32_t> copies) {
-    // one array: the copies' pieces, then the prediction (newest, so it wins ties as before), kPieceEnd between
+void PromptLookup::set_side(std::span<const int32_t> side, std::span<const int32_t> copies,
+                            std::span<const int32_t> views) {
+    // one array: the copies' pieces, the views' (levers 85, 86), then the prediction (newest, so it wins ties as
+    // before), kPieceEnd between
     side_.clear();
     side_ends_.clear();
     behind_side_.clear();
     if (!copies.empty()) {
         side_.assign(copies.begin(), copies.end());
+        side_.push_back(kPieceEnd);
+    }
+    views_begin_ = static_cast<int32_t>(side_.size());
+    if (!views.empty()) {
+        side_.insert(side_.end(), views.begin(), views.end());
         side_.push_back(kPieceEnd);
     }
     copies_end_ = static_cast<int32_t>(side_.size());
@@ -58,6 +65,7 @@ void PromptLookup::push(std::span<const int32_t> tokens) {
 
 PromptLookup::Match PromptLookup::find() const {
     Match best;
+    Match view;   // the longest match in the views: taken only when longer than best (lookup.h set_side)
     const int n = static_cast<int>(seq_.size());
     if (n < 1) return best;
     const int32_t* s = seq_.data();
@@ -84,17 +92,19 @@ PromptLookup::Match PromptLookup::find() const {
             ++side_tries;
             const int k = -2 - p;
             while (len < kMaxMatch && k - len >= 0 && n - 1 - len >= 0 && side[k - len] == s[n - 1 - len]) ++len;
-            if (len > best.length) {
+            const bool in_view = k >= views_begin_ && k < copies_end_;
+            Match& to = in_view ? view : best;
+            if (len > to.length) {
                 const int end = *std::upper_bound(side_ends_.begin(), side_ends_.end(), k);
                 if (k + 1 < end) {
-                    best = {len, k + 1, end - 1 - k, true, k < copies_end_};
-                    if (len == kMaxMatch) break;
+                    to = {len, k + 1, end - 1 - k, true, k < copies_end_};
+                    if (len == kMaxMatch && !in_view) break;   // a full view match still loses a tie: walk on
                 }
             }
             p = side_prev_[static_cast<size_t>(k)];
         }
     }
-    return best;
+    return view.length > best.length ? view : best;
 }
 
 // ------------------------------------------------------------------------------------------------ window rule
@@ -108,12 +118,21 @@ namespace {
 // The confirmed class (lookup.h): 0.99, so the first wide round after a held copy is tried; it learns from there.
 constexpr double kPrior[WindowPolicy::kClasses] = {0.20, 0.35, 0.50, 0.60, 0.70, 0.80, 0.95, 0.99, 0.95};
 constexpr double kPriorWeight = 4.0;
+// The confirmed class's prior weighs more (lever 10b, README "cat -n edits"): in an edit a confirmed copy may end at
+// its very first draft (the edit right behind the round that confirmed it). At weight 4 that one refusal took the
+// class from 0.99 to 0.79, and the request's next copy ran in 7- to 25-row rounds until the class had relearnt (the
+// App's cat -n edit: 13 lookup rounds, 500 ms; the other forms 7-8, 314-350 ms). At 16 it stays at 0.93; how far a
+// copy goes is CopyRuns' part, which learns from that run too.
+constexpr double kConfirmedPriorWeight = 16.0;
 constexpr double kMemory = 64.0;   // counts are scaled down beyond this many observations (recent rounds weigh more)
 
 }  // namespace
 
 WindowPolicy::WindowPolicy() {
-    for (int c = 0; c < kClasses; ++c) ok_[c] = kPrior[c] * kPriorWeight, bad_[c] = (1.0 - kPrior[c]) * kPriorWeight;
+    for (int c = 0; c < kClasses; ++c) {
+        const double w = c == kConfirmed ? kConfirmedPriorWeight : kPriorWeight;
+        ok_[c] = kPrior[c] * w, bad_[c] = (1.0 - kPrior[c]) * w;
+    }
 }
 
 int WindowPolicy::length_class(int L, bool confirmed, bool edit) {

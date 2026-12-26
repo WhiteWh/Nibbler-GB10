@@ -1,13 +1,14 @@
 // batch.h - several requests at once on the Core's slots (design A18, D8, A17; milestone M6): requests wait in a
 // queue for a free slot; a request's prompt is matched against the conversation cache (cache.h) and only the rest is
 // read; prompt reads run one at a time, the shortest rest first (read_order.h), in chunk parts interleaved with the
-// decode rounds of the other slots; every
+// decode rounds of the other slots (short reads of several slots share prompt windows, lever 21); every
 // decode round puts the rows of all decoding slots (anchor + drafts each) into one window, so one weight stream
 // serves them all, with the drafter block for every slot that wants DFlash drafts. The rows are shared out by the
 // rule of design A13 across the slots. Cancellation per request between rounds. Used by the Engine (engine.cpp) and
 // by the tests; one thread (the launch thread) calls everything.
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -38,6 +39,10 @@ struct BatchConfig {
                                     // writers finish sooner, the writers get fewer rounds (README "Many readers behind
                                     // writers": 8 agents, 600 ms, first token 18.5 -> 4.5 s; a lone writer beside a
                                     // 64K read stalls 0.7 s at a time)
+    double agent_slice_ms = 0;      // lever 22 (README "The automatic slice"): the slice while no decoding slot is
+                                    // watched (BatchRequest::watched); the larger of this and prompt_slice_ms applies
+                                    // then. So agents get their first token sooner and a chat beside a read never
+                                    // waits more than one chunk part. 0: off (the server's default too)
     int window_prompt_max = kMaxWindow;   // prompt pieces up to this many tokens go through 32-row windows
     int interleave_chunk = 0;       // while other slots decode, prompt segments of at most this many tokens (shorter
                                     // chunk parts: shorter gaps for the writers, slower reads; 0: no limit)
@@ -53,9 +58,17 @@ struct BatchConfig {
                                     // chunks, at the chunk ends the read has anyway) and one where the prompt leaves
                                     // the longest cached prefix (kForkMin or more past the restart point), so a new
                                     // question about the same long document resumes near its end instead of re-reading it
+    int repeat = -1;                // exact repeats (docs/LEVERS.md 84, README "Exact repeats"): a read's end is kept as a
+                                    // snapshot entry of its own (ConvCache::end_begin), so the same prompt again reads
+                                    // nothing. 1 on, 0 off, -1: on unless NIBBLER_REPEAT=0
     int copy_corpus_mib = 0;        // > 0 (docs/LEVERS.md 12, off by default; README "Copy corpus"): a ring of this many
                                     // MiB (tokens and index) of what earlier requests read new and wrote, from which
                                     // later requests' lookup drafts copy (corpus.h); requests with a salt stay out
+    bool read_ahead = false;        // docs/LEVERS.md 54 (README "Read ahead"; the Engine's default, NIBBLER_READ_AHEAD=0
+                                    // off): a reply with thinking and no call is read again while the batch idles, in
+                                    // the form a client that drops the thinking sends it back, so that client's next
+                                    // turn finds it cached (ahead_step). Needs the cache and the chunk parts (slots > 1)
+    int read_ahead_min = 64;        // reads ahead shorter than this are not worth a launch (> kMaxWindow: chunks only)
 };
 
 inline constexpr int kDoneCancelled = -1, kDoneError = -2;
@@ -105,6 +118,10 @@ struct BatchRequest {
     // cache_prompt: false bypasses the conversation cache as if it were off (a cold read, no snapshots, nothing kept
     // at the end); only make_room may still evict idle conversations when the KV pool has no pages for the read
     bool cache = true;
+    // Someone watches its tokens arrive (a chat; RequestSpec::watched): while it writes, other requests' prompt reads
+    // take one chunk part per decode round, never BatchConfig::agent_slice_ms. False: an agent or a client that waits
+    // for the whole answer, whose rounds may wait for a longer slice. Only when the slice is taken, never the tokens.
+    bool watched = true;
 };
 
 class Batch {
@@ -122,6 +139,15 @@ public:
     bool busy() const;
     int queued() const { return static_cast<int>(queue_.size()); }
     int running() const;
+    // Read ahead (BatchConfig::read_ahead): while the batch is not busy, its caller runs ahead_step as long as
+    // ahead_pending says so, checking for new requests between the calls. Each call runs at most one chunk part; the
+    // next step() stops a read in flight at once (the request goes first; the read starts over when the batch idles).
+    bool ahead_pending() const { return !ahead_.empty(); }
+    bool ahead_step(std::string* error);   // false: a GPU error
+    // the time the kept reads ahead took (from their start to their end, requests' rounds never come between) and the
+    // longest chunk part one ran: the longest a request that came during a read ahead can have waited for it
+    double ahead_ms() const { return ahead_ms_; }
+    double ahead_part_max_ms() const { return ahead_part_max_ms_; }
 
     enum class State : uint8_t { idle, waiting, reading, decoding };
     struct SlotView {
@@ -139,6 +165,11 @@ public:
     const CopyCorpus* corpus() const { return corpus_.get(); }
     double last_round_ms() const { return last_round_ms_; }
     int last_round_rows() const { return last_round_rows_; }
+    // Lever 21: prompt windows that read several slots at once, and their rows; the same for joint prompt chunks
+    uint64_t joint_windows() const { return joint_windows_; }
+    int64_t joint_rows() const { return joint_rows_; }
+    uint64_t joint_chunks() const { return joint_chunks_; }
+    int64_t joint_chunk_rows() const { return joint_chunk_rows_; }
 
 private:
     struct Running;
@@ -147,11 +178,22 @@ private:
     bool prepare_read(int s, bool wait, std::string* error);
     bool open_read(int s, std::string* error);
     bool prompt_slice(bool alone, std::string* error);
+    double slice_ms() const;
     bool read_piece(Running& r, bool alone, std::string* error);
+    bool joint_read(bool* done, std::string* error);
+    bool joint_window(bool* done, std::string* error);
+    bool joint_chunk(bool* done, std::string* error);
+    bool joinable(int s, int cap) const;
+    bool chunk_joinable(int s) const;
+    int join_rows(int s, int room) const;
+    bool piece_read(int s, bool chunk, std::string* error);
     bool decode_round(std::string* error);
     int next_read();
+    int next_joinable(int cap);
     void complete(int s, int finish, const std::string& error);
     void fail_all(const std::string& error);
+    void queue_ahead(const Running& r, int finish);
+    void stop_ahead();
 
     Core& core_;
     ConvCache* cache_;
@@ -162,14 +204,32 @@ private:
     std::vector<ReadWait> read_wait_;   // next_read's ranks, kept to allocate nothing per pick
     int64_t read_total_ = 0;        // prompt tokens read since the start (lever 55: the waiting reads' ageing)
     bool read_fifo_ = false;        // NIBBLER_READ_ORDER=fifo: reads in admission order, as before lever 55
+    bool repeat_ = true;            // BatchConfig::repeat resolved
     int reading_ = -1;              // the slot whose prompt is being read
+    // Lever 21 (README "Joint prompt windows", "Joint prompt chunks"): reads opened to share the reading slot's prompt
+    // windows or chunks, in the order they take over as reading_ (each is open: its conversation, pages and Generator;
+    // no chunk of it in progress)
+    std::vector<int> joined_;
+    bool joint_ = true;             // NIBBLER_JOINT_READ=0: one read per window or chunk, as before lever 21
     bool last_was_decode_ = false;
     RoundCost cost_;                // T(R) of multi-slot rounds
-    uint64_t next_id_ = 1, rounds_ = 0;
+    uint64_t next_id_ = 1, rounds_ = 0, joint_windows_ = 0, joint_chunks_ = 0;
+    int64_t joint_rows_ = 0, joint_chunk_rows_ = 0;
     double last_round_ms_ = 0;
     int last_round_rows_ = 0;
     server::RouteLog* routes_ = nullptr;
     std::unique_ptr<CopyCorpus> corpus_;   // BatchConfig::copy_corpus_mib (null: off)
+    // read ahead: the replies waiting, oldest first; the front's read is in flight while ahead_slot_ >= 0
+    struct Ahead {
+        std::vector<int32_t> ids;   // the conversation as the next prompt of a client that drops the thinking starts
+        std::string salt;
+        int prompt = 0;             // the reply's prompt length: the read resumes at its last turn header
+    };
+    std::deque<Ahead> ahead_;
+    int ahead_slot_ = -1, ahead_conv_ = -1;
+    int ahead_pos_ = 0;                               // the next position the read in flight starts a piece at
+    std::chrono::steady_clock::time_point ahead_start_;
+    double ahead_ms_ = 0, ahead_part_max_ms_ = 0;     // ahead_ms(), ahead_part_max_ms()
 };
 
 }  // namespace fp4::engine

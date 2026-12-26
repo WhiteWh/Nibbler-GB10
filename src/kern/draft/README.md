@@ -16,12 +16,14 @@ below). Fixture: `tests/kern/draft/data/draft_cases.bin`, written by `drafter_re
 | `draft_model(w)` | once at load: the weight pointers plus the K-plan of every matrix and the RoPE table (`theta[d] = f32(1e7^(-d/64))`, from double) |
 | `draft_rings_clear(rings, ring, stream)` | tags of one ring (or all, ring < 0) to -1: fresh rings, or a slot given to a new conversation |
 | `draft_commit(m, rings, taps, ldt, rows, ncap, n_live, ring_end, scratch, stream, pdl)` | rows i < n: taps row i -> fc, hidden_norm, k/v of the 5 layers, k_norm, RoPE at `rows[i].pos` -> ring cells, then the tag. A row is written only if `pos < ring_end[ring]`. ncap <= 32, 13 launches |
+| `draft_commit_rows(m, rings, taps16, ldt, rows, ncap, n_live, ring_end, work, scratch, stream, pdl)` | the same over any number of rows in one pass (lever 68b, section "Many-row commit"): fc and the 5 k/v products as `prod_rows` tiles that read each weight once, a row's bits as in `draft_commit`, rows gated by `ring_end` as there (lever 68d; nullptr: every row lands). Up to 32 rows it is `draft_commit`; `work` (`draft_commit_rows_bytes(ncap)`, 29.8 MB at 2,080 rows) holds fc's output, normed in place, then k/v |
 | `draft_round(m, rings, slots, ncap, n_live, out, scratch, stream, pdl)` | slots s < n (ncap <= `m.scratch_slots` <= 16, M8): block + candidates + walk -> `out.drafts[s][0..6]`, `out.q[s][0..6]`. Reads the rings, never writes them. 92 launches up to 4 slots; above, every product is one `prod_rows` tile pass over all 8 ncap rows (each weight read once) and the head selection and rescoring run per 32 rows (95-99 launches). A slot's bits do not depend on ncap |
 | `draft_block`, `draft_walk` | the two halves of `draft_round` (timing, tests) |
 | `draft_scratch_bytes(slots = 4)` | scratch for passes of up to `slots` slots: 47.8 MB for 4 (27.8 MB of it the 28 candidate logit rows), about 94 MB for 8, 187.7 MB for 16; one scratch serves commit and round in turn. A scratch for more than 4 slots needs `DraftModel::scratch_slots` set to the same number (M8) |
 | `draft_debug(scratch, slots = 4)` | views of h, candidates, head values, g, the walk's rows, layer-0 values, the commit's c, the selector's full lattice (`lattice`, [s][7][16 predecessors][16], 2026-12-17: the tree-cut study reads it through `Core::draft_lattice`, src/engine README "Tree cut after layer 5") |
 | `draft_screen_bytes()`, `draft_screen_build(m, buffer, stream)` | fast path, optional: an NVFP4 copy of the head (286.1 MB = 0.266 GiB of device memory, the only extra memory) built from `m.w.lm_head`; afterwards `draft_walk` scores all ids with it, keeps the best `kDraftScreenK` = 32 per row and takes the top 16 of their exact BF16 scores. Synchronises the stream |
-| `draft_screen_bytes(hot)`, `draft_screen_build(m, buffer, stream, hot[, order, n])` | the screen of the hot vocabulary only (`draft_hot_rows(hot)` rows, section "Hot vocabulary"); `m.hot` holds its ids |
+| `draft_screen_bytes(hot)`, `draft_screen_build(m, buffer, stream, hot[, order, n])` | the screen the engine uses: all ids in 2-bit codes (section "The hot screen in 2 bits"), those of the hot set (`draft_hot_rows(hot)` ids, section "Hot vocabulary") that any text may hold first, the others in groups by script (section "Script groups"), 159.8 MB; `m.hot` holds the rows' ids, `m.group_end` the groups |
+| `draft_vocab_groups(m, ids, group, speaks)`, `draft_text_groups(speaks, tokens, n)` | host: each id's script group and the group it is a sign of; the groups for a text from its last 64 tokens. The engine writes them per ring to `m.groups_on` before every window that drafts |
 | `draft_compress(m, scratch, stream)` | fast path, optional: converts the drafter's 10 matrix kinds (fc, kernel/hidden projections, q, k, v, o, gate, up, down) to NVFP4 in place (codes + scales overwrite the BF16 weights; the `draft_scratch_bytes()` scratch is the staging area, no extra memory); sets `m.nvfp4` and `m.tc_attn` (tensor-core attention). Once, after `draft_model`; the BF16 drafter weights are gone afterwards |
 
 Alternatives (M9, the draft tree): with `DraftOut::alt` / `alt_q` set (both or neither), the walk also writes per
@@ -52,14 +54,15 @@ conversation and cells of positions below a resume point (lo) are never read, wh
    n0 in its `DraftSlot`s (spec 08 5.4); with a ring snapshot (A17): lo = 0.
 4. **Prompt.** After the prefill sub-graph(s): `draft_commit` for positions max(lo, n - 2047) .. n - 1 (earlier ones
    are never read), at most 32 rows per call, `ring_end = nullptr`. Chunked prefill may commit each chunk's rows
-   right after the chunk.
+   right after the chunk. Since lever 68b the engine commits 128 rows or more in one `draft_commit_rows` pass.
 5. **Every round, after acceptance (A14), in the same graph.** Window rows of slot s are at positions p .. p+w-1
    (anchor + drafts). Accept writes, per slot, on the device: `ring_end[ring] = p + m + 1` (anchor + kept drafts) and
    the next `DraftSlot{ring, anchor = t_m (the bonus / sampled token), pos = p + m + 1, lo}`. Then
    `draft_commit` over all window rows (taps of this window, `rows[i] = {ring of the row's slot, its position}`,
    ncap = window rows, at most 32 per call) - only kept rows land in the ring, so the host never needs m (its
    products on a graph branch from the last tap, only the store after the accept: measured, dropped, src/engine
-   README "Round tail leftovers"). Then
+   README "Round tail leftovers"); the engine's 128-row windows commit in one `draft_commit_rows` pass with the same
+   `ring_end` (lever 68d). Then
    `draft_round` over all drafted slots (one call) -> drafts and q into the result block (mapped) for the next plan (A13:
    `q` is the calibration input of `f_class`).
 6. **Limits.** Up to 16 slots per `draft_round` call (M8; before: 4, and 8 slots needed two calls that read the
@@ -74,11 +77,12 @@ target's own draw decides what is kept. The exception is the speculative-samplin
 `DraftOut::sample` (per pass slot, `DraftSample`) and `DraftOut::qtab` (per ring, `DraftQ`): a slot whose sample
 entry is on takes `walk_sampled` instead of the greedy walk. Per row e (warp per slot, lane = candidate):
 
-- scores v = the lattice row of the drawn predecessor (row 0: the anchor), or with `src = 1` the head values of the
-  row alone; ranks by value desc, candidate index asc;
+- scores v = the lattice row of the drawn predecessor (row 0: the anchor); ranks by value desc, candidate index asc
+  (the head values of the row alone, `src = 1` set by `NIBBLER_SPEC_Q=head`, were removed on 2026-12-22);
 - q_e = exp((v - v_max) / (T x qtemp)) over the ranks the request's top-k (at most 16), top-p (smallest prefix of
   the top-k mass reaching top_p) and min-p keep, divided by their sum; all sums in rank order, so q is one set of f32
-  numbers; qtemp 0.8 by default (engine README "Speculative sampling": the largest sum min(p, q) on recorded rows);
+  numbers; qtemp = `kDraftQTemp` = 0.8 (engine README "Speculative sampling": the largest sum min(p, q) on recorded
+  rows; `NIBBLER_SPEC_QT`, which set it, was removed on 2026-12-22);
 - the draw: u from Philox (seed, counter (P, 3, anchor position, 0), P = the draft's position), the first rank r
   with u x sum < cum_r;
 - writes d_{e+1} into `drafts`, the row's largest share into `q` (the window rule's calibration input: it depends on
@@ -106,7 +110,9 @@ q_2(. | d_1), chi-square z 0.41 / -1.41).
 ## The fast drafter (`draft_screen_build` + `draft_compress`)
 
 Drafts never change the output, so the fast drafter is bound by AL, not by bits; it stays deterministic and
-batch-invariant (each slot alone = its row in a 4-slot pass, checked).
+batch-invariant (each slot alone = its row in a 4-slot pass, checked). The engine always runs it (`NIBBLER_DRAFT16`,
+which kept the 16-bit drafter, was removed on 2026-12-22); the 16-bit forms stay for `kern_draft_tests`, whose BF16
+checks are the reference the fast drafter is checked against.
 
 - Screen: the head copy is NVFP4 (E2M1 codes, one E4M3 scale per 16, matrix scale2 = amax / 2688; each scale is the
   one of e4m3(amax/6/scale2) and its two neighbour bytes with the least squared error). `prod` scores rows 1..7 in
@@ -122,19 +128,21 @@ batch-invariant (each slot alone = its row in a 4-slot pass, checked).
 - AL gate (A7, chat/01..12 at 128 tokens, `draft_probe`, pooled): 16-bit drafter with screen 2.966, fast drafter
   2.926 (-1.35 %, gate 2 %); single cases move both ways (chat/01 1.80 -> 1.69).
 
-## Hot vocabulary (`NIBBLER_DRAFT_VOCAB=N`, 2026-12-09, branch pr-hotvocab)
+## Hot vocabulary (`draft_screen_build(.., hot)`, 2026-12-09, branch pr-hotvocab)
 
 The screen reads all 248,320 head rows every round (286 MB, about half of the walk), yet a draft that is not a
-frequent token rarely survives. With `NIBBLER_DRAFT_VOCAB=N` (engine, read at load; 0 or unset: the full screen) the
-screen holds only T = N rounded up to 128 rows: the 33 added tokens 248044..248076 (chat template, `<think>`, tool
+frequent token rarely survives. With hot = N (the engine: 131,072, core.cpp `kDraftVocab`; 0: the full screen; the
+variable `NIBBLER_DRAFT_VOCAB` that set it was removed on 2026-12-22) the screen holds only T = N rounded up to 128 rows: the 33 added tokens 248044..248076 (chat template, `<think>`, tool
 calls), then the ids of `hot_vocab.inc` by count, then the lowest ids (merge ranks) until T is full; ascending, so
-"id asc" on a tie still holds. The rows keep the full screen's codes and scales (scale2 of the whole head), so a hot
-id scores as before. `hot_select_kernel` (section "Drafter kernels, round tail" below: a cluster of 8 CTAs per row,
+"id asc" on a tie still holds. Its rows had the full screen's codes and scales until 2026-12-26; since then they are
+in 2-bit codes (section "The hot screen in 2 bits"; the sizes and times here are the older form's). `hot_select_kernel` (section "Drafter kernels, round tail" below: a cluster of 8 CTAs per row,
 each the exact 32 best of its eighth, CTA 0 ranks the 256) replaces `head_select`, which is fixed to 248,320 columns;
-it maps rows to ids, and the rescore and ranking run as before. Memory at 96K: 113 MB instead of 286 MB. From 9
-screen rows (the 4- and 8-slot graphs) `hot_pick_kernel` selects instead, from the screen's chunk maxima (section "The
-hot screen, o, q|k|v and kp at 33-64 rows", lever 18b).
+it maps rows to ids, and the rescore and ranking run as before. Memory at 96K: 113 MB instead of 286 MB. Today
+`hot_pick_kernel` selects instead, from the screen's chunk maxima (from 9 screen rows since lever 18b, section "The hot
+screen, o, q|k|v and kp at 33-64 rows"; at every row count since lever 89, section "The hot pick at one slot").
 `NIBBLER_DRAFT_VOCAB_ORDER=<file>` (int32 ids, most wanted first) replaces `hot_vocab.inc`, for trying other orders.
+Since lever 90 the screen holds every id, and of the hot set a round always scans only the ids that any text may hold;
+the rest and the ids outside the set go by script (section "Script groups").
 
 Output: only drafts change, the target verifies every row (greedy: the same tokens, `drafted copy / chat / m5`,
 `window`, `prompt identity short`, `cache`, `parallel` pass with 98304). Sampled (rs): `DraftQ` holds the 16
@@ -169,10 +177,13 @@ unchanged (4.74). `batch_probe speed 4 8 tokens=128`: 34.8 / 34.3 / 34.1 / 37.3 
 
 ## Prompt ids outside the hot set (`DraftModel::extra`, 2026-12-09, branch pr-hotprompt)
 
+(Since lever 90 read "hot set" as the script groups the slot's rows scan, section "Script groups": the engine keeps up
+to 512 prompt ids of each group and lists those of the groups that are off.)
+
 With the hot screen the drafter can never propose an id outside it, even when the reply copies it from the prompt.
 So each slot keeps up to `kDraftExtra` = 512 of its prompt's ids that the hot set lacks (engine: mapped table, filled
-by `job_start` from the prompt's tokens, first come; rebuilt from the history on resume; cleared on reset;
-`NIBBLER_DRAFT_EXTRA=0`: off). Every round, `extra_ids_kernel` copies its ring's list to rows 1..7, the ids are
+by `job_start` from the prompt's tokens, first come; rebuilt from the history on resume; cleared on reset; always on
+in the engine since `NIBBLER_DRAFT_EXTRA=0`, which turned it off, was removed on 2026-12-22). Every round, `extra_ids_kernel` copies its ring's list to rows 1..7, the ids are
 scored exactly (`head2_rescore_ids` with a per-row count; BF16 head: `extra_bf16_kernel`), and `hot_select_kernel`
 selects the 32 best over the T screen values and these exact values together; the rescore and ranking run as before.
 An empty list costs the two small launches. Drafts only: the target verifies every row.
@@ -336,7 +347,9 @@ weight tile; at 16..64 rows those reads, not the 4-bit weights, bound the produc
   row count is 8 x ncap, and the engine's drafter graphs come in tiers of 1, 4, 8, 16 slots, so: 1 slot gate|up and
   down, 2-4 slots everything but the kernel projections (screen: 28 rows), 5-8 slots all (screen: 56 rows; since lever
   18b the kernel projections there run as prod() per 32 rows instead, and o and q|k|v with 4 chains per CTA: section
-  "The hot screen, o, q|k|v and kp at 33-64 rows" below), 9-16 slots none. The choice never changes a bit.
+  "The hot screen, o, q|k|v and kp at 33-64 rows" below), 9-16 slots none (since lever 20f the hot screen there runs
+  as `draft_screen_rows` for the pick, and the tiles take the shape that measured fastest per matrix: section "9..16
+  slots" below). The choice never changes a bit.
 - The commit's fc product (10,240 inputs, 8..32 rows) reads f16 taps (`draft_commit` overload): the NVFP4 fc rounds
   its f32 input to f16 at the mma anyway, so the engine now writes its taps as f16 (half the bytes) and the bits stay.
 
@@ -428,7 +441,7 @@ rounds of the two runs paired by order: the same tokens, the same 113 rounds): 8
 round (paired median -378 us), the round -349 us (median; mean -298) of 29.8 ms; 4 at once drafter 1,759 -> 1,596
 (paired -159 us), the round -103 us of 23.4 ms. The target's part moved +24 / +50 us (paired medians), as much as it
 moves between two runs of one binary (+59 / +88 us). At 1 slot nothing changes (7 screen rows); at 9-16 slots neither
-(64+ screen rows: the prod_rows tiles and hot_select).
+(112 screen rows: the prod_rows tiles and hot_select; lever 20f below changed that).
 
 Measured and dropped: o, q|k|v, kp and down with the reduction through a cluster's shared memory (slower everywhere;
 src/kern/prod README); 2 chains per CTA; 4 chains for kp, down and fc (rowspeed at 64 rows: kp 18.4 against 11.2 us,
@@ -442,6 +455,250 @@ draft_hot_select with the same extras; `hot 131072` runs whole rounds at 2, 3, 4
 with 300 extras that win places) with every change off (g_draft_hot_pick, g_draft_rows_cl, g_draft_kp_split = 0) and
 on, the screen's values poisoned before the second run (a skipped chunk read by the pick would show), every output
 bit for bit; `dump` gives the same file as master f04f54a.
+
+### 9..16 slots: the hot pick and a tile shape per matrix (lever 20f, 2026-12-23, branch pr-l20f)
+
+In the many-row windows of 16 and 32 at once (src/engine README "Several slots, batch-tp", lever 20) the drafter runs
+one or two calls of 16 slots: 128 block rows, 112 screen rows, whatever the live count. Per round (ktrace, `batch_probe
+serve rounds 5 slots=16,32 w=2,4 kv=2`, NVIDIA's checkpoint, the probe's short contexts) it took 3.7 ms at 16 at once
+and 7.4 ms at 32 (two calls). Per call: the hot screen on the prod_rows tiles 1,083 us, hot_select 537, gate|up 604,
+down + o 684, kp 245, q|k|v 164, attention 129 + merge 67 (on 16 full rings of 2,047 positions: 1,210 + 320).
+
+**Not built: a depth cut.** `batch_probe serve speed 16 32` now counts the DFlash drafts the planner takes per
+slot-round (0..7). In windows of more than 32 rows: 16 at once 7 / 13 / 17 / 15 / 14 / 11 / 7 / 17 %, 32 at once 8 /
+19 / 19 / 17 / 12 / 8 / 6 / 12 % (934 and 2,294 slot-rounds). All seven drafts are taken in 12-17 % of them, and the
+plan that takes them is made a round after the drafter ran, so a shorter walk or block would change what is proposed
+and lose kept tokens: an option at most, not an exact lever.
+
+**Kept, exact** (`g_draft_many`, test only: 0 gives the forms before):
+
+- **The hot pick at 112 rows.** `draft_walk` runs the hot screen as `draft_screen_rows` (now up to 128 rows; the
+  running maxima `run` sized for 16 x 7 rows) and `hot_pick_kernel` instead of the tiles and `hot_select_kernel`.
+  Alone the staged screen is slower there (`rowspeed`, 112 rows: tiles 1,205 us, staged 1,328), but hot_select's pass
+  over all of z (112 x 131,072 f32) goes: 537 -> 18 us. Candidates + walk at 16 slots 1,703 -> 1,324 us (-22 %).
+- **A tile shape per matrix at 128 rows** (`prod_rows_tiles`, src/kern/prod "tile shapes"; every shape gives prod()'s
+  bits per row, `kern_draft_tests rows` checks shapes 1..3 above 64 rows). `rowspeed` at 128 rows, us, default 64 x
+  128 / draft_prod_rows / 128 x 64 / 128 x 128:
+
+| matrix (chains) | default | staged | 128 x 64 | 128 x 128 | taken |
+| --- | ---: | ---: | ---: | ---: | --- |
+| kp 512x2048 (8) | 23.7 | 19.9 | 22.7 | 42.6 | default (staged: no gain in the round, 259 / 260 us per call) |
+| q\|k\|v 2560x2048 (8) | 26.7 | 72.9 | 25.3 | 44.1 | 128 x 64 |
+| o 2048x2048 (8) | 25.7 | 46.9 | 24.5 | 43.4 | 128 x 64 |
+| gate\|up 12288x2048 (4) | 113.8 | 215.3 | 104.4 | 99.5 | 128 x 128 |
+| down 2048x6144 (8) | 67.7 | 85.9 | 63.8 | 115.5 | 128 x 64 |
+| hot screen 131072x2048 (1), 112 rows | 1,204.5 | 1,328.0 | 1,135.9 | 1,081.4 | staged (for the pick) |
+
+`kern_draft_tests many` (graphs of 5 calls, before / after A B B A x 3 in one process, hot screen 131,072, every slot
+reading 2,047 positions; us per call):
+
+| call | before | after | |
+| --- | ---: | ---: | ---: |
+| block, 16 slots, 16 rings of their own | 3,497 | 3,362 | -3.9 % |
+| candidates + walk, 16 slots | 1,703 | 1,324 | -22.3 % |
+| round, 16 slots, own rings | 5,362 | 4,860 | -9.4 % |
+| round, 16 slots, 4 / 8 of them live | 3,154 / 3,831 | 2,544 / 3,233 | -19.3 / -15.6 % |
+| round, 12 slots (one shared ring) | 4,496 | 3,925 | -12.7 % |
+| block, 16 slots, own rings of 300 positions | 2,299 | 2,167 | -5.7 % |
+
+In the engine (ktrace as above, `many=0` then the default in one GPU lock, drafter per round): 16 x 2 rows 3,951 ->
+3,455 us, 16 x 4 3,977 -> 3,378, 32 x 2 7,289 -> 6,351 (walk 3,440 -> 2,642, block 3,845 -> 3,714), 32 x 4 8,306 ->
+6,344 (the "before" leg ran hot; an earlier pair, with the three-chunk attention below still in, which is equal at
+these short contexts: 3,747 -> 3,272, 3,639 -> 3,275, 7,383 -> 6,353, 7,311 -> 6,351). So -0.4..-0.6 ms per round at
+16 at once and -0.9..-1.0 ms at 32 (1-1.5 % of 40-77 ms).
+
+Bits: `kern_draft_tests many` runs whole rounds at 9, 10, 12 and 16 slots (n_live, without and with 300 extras) in
+both forms, the screen's values poisoned before the new one: 164 of 164 slots bit for bit on the 131,072-id screen
+and on a 16,384-id one, where the extras win 610 places (on the big screen the full screen's 32 best of every row are
+all hot); `wide` and `hot 131072` (each slot alone == its row in 16-, 8- and 5-slot passes) and `batch_probe serve
+identity 16 32` (each request at once == alone) cover the forms against the 1-slot ones.
+
+**Tried, not kept.** kp on draft_prod_rows (alone 23.7 -> 19.9 us; in the round 259 against 260 us per call).
+Attention with three chunks per CTA (CTA z of 6 takes chunks z, z + 6, z + 12; Q's norm, RoPE and fragments once per
+CTA, the next chunk's keys in flight during P V; the same bits): attn_tc2 866 -> 703 us per call when the slots share
+one ring (its cells in L2), but 1,241 -> 1,240 on 16 full rings of their own, 266 -> 264 at 300 positions, and +15 /
++6 us at 4 / 8 live slots (half the SMs idle): nothing in the engine's case.
+
+**Left.** The attention at full rings reads 16 x 2,047 x 5 KB = 168 MB per call in ~1.2 ms (~135 GB/s; 0.7 ms when
+the cells sit in L2): a form that loads a chunk's keys and values together (its DRAM rows once) is worth ~-0.4 ms per
+call at long contexts. The hot screen on 128 x 128 tiles with the chunk keys and skipped stores in a tile epilogue:
+built, next section.
+
+### The hot screen on tiles with the keys in their epilogue (lever 20h, 2026-12-23, branch pr-l20h)
+
+Above 64 rows `draft_screen_rows` runs src/kern/prod/tile_core.cuh's 128 x 128 tiles (`Cfg<NVFP4, 1, 2, 4, 4, 4, 3>`,
+48 persistent CTAs) with a whole-tile epilogue (`tile_out`, src/kern/prod README) in place of the staged rows kernel:
+one job is one 128-id chunk against every row, so the CTA holds all of the chunk's values. Per row the largest key over
+the warp's 4 m16 tiles in registers, the 8 lanes of a column by shuffles, the 2 warps of a column in shared memory;
+then ck, the running maxima (`atomicMax`, the lower bound from the 32 slots) and the kept y as `ScreenKeys` does. The
+n8 tiles past the live rows skip their mma (`ncols`). Bits: y = sum * scale2 from the tiles (prod()'s bits per row, as
+the staged kernel's), the keys of the same y: the same ck, maxima and y. `g_draft_screen_tiles = 0` or
+`NIBBLER_SCREEN_EPI=0` (tests only) keep the staged rows.
+
+`kern_draft_tests rowspeed hotscreen`, screen with the keys, staged -> tiles, us per call (graphs of 8, median of 7;
+"maxima": the engine's form, running maxima zeroed before each call; two runs in different sessions):
+
+| live of rows | every y | with the maxima |
+| --- | ---: | ---: |
+| 72 of 72 | 1,006 -> 947; 1,258 -> 1,105 | 952 -> 1,179; 1,098 -> 961 |
+| 28 / 56 / 84 of 112 | 771 -> 784 / 1,017 -> 945 / 1,372 -> 1,257 | 748 -> 791 / 1,014 -> 931 / 1,269 -> 1,120 |
+| 112 of 112 | 1,627 -> 1,319; 1,645 -> 1,260 | 1,574 -> 1,279; 1,529 -> 1,228 |
+| 128 of 128 | 1,773 -> 1,388; 1,938 -> 1,440 | 1,736 -> 1,341; 1,689 -> 1,279 |
+
+So -0.25..-0.3 ms per full 112-row call; at 28 live rows of 112 (the second call at 17..20 slots) +40 us. `kern_draft_tests
+many` (the forms before lever 20f against now, A B B A in one process): candidates + walk at 16 slots 1,769 -> 1,154
+us (-34.8 %; lever 20f alone measured -22 %), round 16 slots own rings 5,211 -> 4,457 (-14.5 %). In the engine: src/engine
+README "Head and drafter screens at 33-128 rows".
+
+Bits: `kern_draft_tests rows screen` (both screens: 72, 112, 128 rows, n_live R - 20 and 28, without and with running
+maxima: keys, maxima and y equal; with maxima every y of a chunk at or above the row's final bound, the ones the pick
+may read, 18 of 18 cases each), `many` (164 of 164 slots), `wide`, `batch_probe serve identity 16 32`.
+
+## The hot screen in 2 bits (lever U9, 2026-12-26, branch pr-bu9)
+
+The hot screen only chooses the 32 ids per row that are then scored exactly, so its values need not be good, only its
+order near the top. Its rows are now in 2-bit codes (`ProdMatrix::code_bits` = 2, src/kern/prod README "2-bit codes"):
+a value is +-2 or +-6 times the E4M3 scale of its block of 16, 84.4 MB instead of 151.5 (131,072 ids; -67 MB of
+device memory). `draft_screen_build` makes them at load from the BF16 head; no file. The scale byte with the smallest
+squared error is searched from 10 below to 1 above the byte that puts the block's largest value at 6 (the best of a wide
+search lies there for 99.98 % of the blocks). Relative squared error of the head's weights: 3-bit codes 0.025, 2-bit
+0.102, 1-bit 0.354. The full screen (`hot` = 0) and the head's own screen keep NVFP4 (2 bits lose exact top-20 ids
+there: src/kern/head README "Screen in 2 or 3 bits").
+
+Drafts (`draft_probe`, 20 cases x 300 greedy tokens, the engine's plain precision set, NVFP4 -> 2-bit hot screen):
+kept per block of 7 3.940 -> 3.944 (paired: tokens per round +0.09 % +- 0.04, 0.5 % of the 3,813 blocks differ), loop
+AL 3.548 -> 3.564 (1,114 -> 1,109 rounds): no loss. All 20 greedy replies equal token for token. A sampled reply keeps
+its distribution (the accept rule is exact for any drafts), not its tokens for a given seed, as with every change of
+the drafts.
+
+Kernel (`kern_draft_tests rows 2-bit`, us per call, median of 7 graphs of 8 calls, NVFP4 -> 2-bit, one run on a warm
+GPU):
+
+| Rows (slots) | form | us |
+| --- | --- | ---: |
+| 7 (1) | prod() | 602 -> 418 |
+| 14 (2) | prod() | 665 -> 524 |
+| 28 (4) | staged rows with keys | 881 -> 781 |
+| 56 (8) | staged rows with keys | 1,277 -> 1,181 |
+| 112 (9..16) | tiles with keys | 1,897 -> 1,896 |
+
+At 7 rows the 2-bit form reads 200 GB/s, not the 265 of NVFP4: each tile reads every row's activations again, and with
+half the code bytes that share grows; at 112 rows the products, not the bytes, set the time. The staged form with keys
+at 7 and 14 rows is no faster than prod() (426 and 544 us).
+
+In the round (ktrace, `batch_probe same 1 8`, the served stage set, exclusive us per round, median of ~390 / ~440
+rounds, the builds one after the other in one GPU job, NVFP4 -> 2-bit): the screen 542 -> 307 at one request and 811 ->
+708 at 8 at once; at one request hot_select and the rescore after it take ~25 us more, so about -0.2 ms of a ~17 ms
+round (~1.2 %), and -0.1 ms of ~28 (~0.35 %) at 8. All other kernels were 2-3 % faster in the second trace: the
+session, not this change. The staged form with keys and the hot pick at 7 rows too: section "The hot pick at one slot".
+
+Tried with it and dropped (numbers only, the code is gone):
+- The drafter's own matrices (fc and the layers' products) in 3-bit codes ({.5, 1.5, 3, 6} times the scale, 3.5
+  bits per weight): kept per block 3.940 -> 3.909, tokens per round -0.66 % +- 0.49 (rounds +1.3 %, 16 % of the blocks
+  differ). Their bytes, all of them free, are worth 0.20 ms per round at one request (src/engine README "Bound
+  probes"), so 22 % fewer give 0.04-0.09 ms (0.3-0.5 %): it costs more than it saves.
+- The hot screen in 3-bit codes: the drafts of NVFP4 (tokens per round -0.01 %), but fewer bytes saved than with 2 bits.
+
+Bits: `kern_draft_tests rows 2-bit`: prod() (7-28 rows), the staged rows (7-128) and the tiles (77-128) on 2-bit codes
+equal NVFP4 codes of the same values, y and keys, 31 of 31 cases.
+
+## The hot pick at one slot (lever 89, 2026-12-26, branch pr-b89)
+
+`draft_walk` took prod() and hot_select at 7 and 14 screen rows; now the hot screen runs as `draft_screen_rows` and
+`hot_pick_kernel` at every row count (one condition less). In the engine only the 1-slot graph changes: 2 requests run
+in the 4-slot graph (28 rows), which had the pick already.
+
+Whole rounds in `kern_draft_tests hot 131072` with both forms (graphs of 5 calls, A B B A x 3 in one process, medians,
+hot_select -> pick): 1 slot 1,074 -> 1,032 us, 2 slots (no engine graph) 1,383 -> 1,296. In the engine (ktrace, `batch_probe
+same 1 2`, the served stage set, A B B A in four processes, exclusive us per round of the 90 rounds at one request):
+screen 371 / 323 (prod) against 330 / 336 (staged with keys), selection 74 / 68 -> 17.5 / 17.6; from the screen to the
+walk 521 / 462 -> 421 / 428, with every leg scaled by the rest of its round 475 -> 424: -50 us of a 16.1 ms round (0.3 %).
+
+Bits: `hot 131072` compares whole rounds at 1, 2, 3, 4, 5, 8 slots with hot_select's (n_live, without and with 300
+extras, 271 candidates from the extras, the screen's values poisoned before the pick): 80 of 80 slots equal.
+
+## Script groups (lever 90, 2026-12-26, branch pr-b89)
+
+The drafter could never propose an id outside the 131,072 hot ones unless the prompt held it, and in other languages than
+English and Chinese much of a reply lies there. Bound first (64 own prompts, 200 greedy tokens each, the drafter's
+lattice under a screen of the whole vocabulary replayed offline for any set of ids): share of the reply's tokens outside
+the hot ids (in brackets: also not in the prompt), and tokens per round if the whole vocabulary could be proposed:
+
+| | outside | tokens per round |
+| --- | --- | --- |
+| English, code | 0.1 %, 0 % | +0.0 % |
+| Chinese | 4.3 % (3.9) | +0.0 % |
+| German | 8.3 % (7.4) | +1.9 % |
+| French / Spanish / Italian | 7.6 (6.7) / 8.0 (7.0) / 11.5 % | +4.3 / +2.7 / +4.9 % |
+| Russian | 31 % (29) | +6.6 % |
+| Japanese / Korean / Vietnamese | 17 / 33 / 43 % | +4.1 / +2.7 / +6.8 % |
+
+- The whole vocabulary in every round: +75 MB read, about 0.26 ms per round at one request (below: "all"), 1.6 % of a
+  round for everybody, code and English included. Not kept.
+- Another list of the same size: every exchange loses elsewhere (without the rank-filled Latin ids code and English lose
+  1.5 %, without the rank-filled CJK ids Chinese 5 %), so none.
+- **Kept: a round scans the ids of the scripts its conversation is in.** The screen holds all ids (2-bit codes, 248,064
+  rows, 159.8 MB instead of 84.4) in 7 groups of whole 128-id chunks:
+
+| group | ids | on |
+| --- | ---: | --- |
+| 0: the hot set without the scripts below, the added tokens | 100,352 | always |
+| 1: the other ids of Latin letters, digits, punctuation, pieces | 43,392 | 2 signs |
+| 2: Cyrillic | 18,688 | 1 sign |
+| 3: the hot set's CJK ids | 27,520 | 1 sign, or group 4 on |
+| 4: kana and the other CJK ids | 31,616 | 1 kana sign |
+| 5: Hangul | 6,912 | 1 sign |
+| 6: every other script | 19,584 | 1 sign |
+
+  A sign is a token of the script among the slot's last 64 (for group 1 a letter beyond ASCII or an id of the group: one
+  accent may be a name in an English text). Less is read for English and code than before, more for a language only while it
+  is written.
+
+How. `vocab_scripts.inc` (`tools/hot_vocab.py scripts`) holds each id's script. The engine's `script_groups` writes each
+drafting slot's mask before the window (from the tokens it knows: a mask that comes a few tokens late costs nothing
+measurable), the pass's first kernel ORs the masks of its live slots into one gate per group, and a CTA of the screen
+whose group is off ends after reading its gate, before any weight (rows_core.cuh `late`; the tiles above 64 rows leave the
+group's jobs out). A row selects only among the chunks of its own slot's groups, so a slot's drafts do not depend on what
+the others speak. The running maxima (skipped stores) take group 0 only, which every row draws from.
+
+Time (`kern_draft_tests hot 131072`, whole rounds, us per call, medians of 6 legs in one process; "before": 131,072 rows
+in one group):
+
+| slots | before | group 0 | + 1 Latin | + 2 Cyrillic | + 3 CJK | all |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 (7 rows) | 1,030 | 949 | 1,049 | 992 | 1,013 | 1,288 |
+| 2 (14) | 1,318 | 1,252 | 1,365 | 1,304 | 1,324 | 1,671 |
+| 4 (28) | 1,863 | 1,746 | 1,894 | 1,825 | 1,878 | 2,293 |
+| 8 (56) | 2,861 | 2,694 | 2,934 | 2,803 | 2,894 | 3,537 |
+| 16 (112) | 4,694 | 4,388 | 4,820 | 4,570 | 4,642 | 5,858 |
+
+In the engine (ktrace, `batch_probe same 1 2 8 tokens=256`, an English request for C# code, the served stage set, before /
+after / after / before, exclusive us per round from the screen to the walk, every leg scaled by the rest of its round):
+1 request 390 / 295 / 295 / 380, 2 (28 rows) 494 / 306 / 311 / 392, 8 (56 rows) 850 / 526 / 535 / 691 (the first leg ran on
+a slower GPU than the scaling makes up for: read the last against the two in the middle). So -85 us of a ~15 ms round
+at one request (0.6 %), -80 at two, -160 at eight.
+
+Drafts (`draft_probe`, the engine in the served stage set, the same 64 prompts, 200 greedy tokens, a block at every token;
+before -> after; standard error over the prompts in brackets):
+
+| | reply tokens | tokens per round | kept per block of 7 |
+| --- | ---: | --- | --- |
+| English; code; Chinese | 1,600 each | 2.14; 3.78; 1.88, every round the same | 1.36; 3.44; 1.13, the same |
+| German | 1,600 | 1.643 -> 1.672, +1.8 % (0.6) | 0.82 -> 0.85 |
+| French | 1,600 | 1.896 -> 1.961, +3.4 % (1.1) | 1.15 -> 1.24 |
+| Russian | 1,600 | 1.518 -> 1.611, +6.1 % (1.3) | 0.61 -> 0.76 |
+| Spanish | 800 | 1.818 -> 1.860, +2.3 % (1.2) | 0.98 -> 1.01 |
+| Japanese | 800 | 1.649 -> 1.713, +3.9 % (1.1) | 0.95 -> 1.02 |
+| Korean | 800 | 1.515 -> 1.553, +2.5 % (0.4) | 0.66 -> 0.72 |
+| Italian, Portuguese, Polish, Vietnamese | 200 each | +4.7 / 0.0 / +0.6 / +8.1 % (one prompt each) | |
+
+That is all there is to win: with every id in an NVFP4 screen the two prompt sets keep 0.997 and 1.626 drafts per block,
+here 0.994 and 1.624, before 0.928 and 1.598. A greedy reply is the same as before; a sampled one keeps its
+distribution, not its tokens for a given seed, as with every change of the drafts.
+
+Bits: `hotsel` (masks per slot against a CPU sort and hot_select), `hot 131072` (120 of 120 slots on every group, on
+group 0 and with 300 extras; rings with other masks each: 98 of 98 slots equal hot_select on the whole screen and the
+slot alone, values and keys poisoned before the pick; the table and the rule), `many`, `check`.
 
 ## The block against its bytes (lever 7 of docs/LEVERS.md, 2026-12-21, branch pr-lv7)
 
@@ -516,6 +773,73 @@ shorter: attn_tc2 alone measured 631.8 -> 653.7 us per 1-slot block) and attn_tc
   8 at once 325.4 / 319.3 / 329.8 / 327.5. The expected -0.06 to -0.1 ms of a 38-48 ms round (0.2 %) is below the
   run-to-run spread (1-3 %): not measurable in the engine.
 
+## Many-row commit (lever 68b of docs/LEVERS.md, 2026-12-24, branch pr-q68)
+
+The ring commit after a chunked read (up to 2,080 rows: the last 2,047 positions and the rows of a part-filled call)
+ran as 64-65 `draft_commit` calls of 32 rows, each reading the commit's weights again (fc 10,240 x 2,048 NVFP4 and the
+5 k/v matrices). `draft_commit_rows` runs the same five steps once over all rows: fc as `prod_rows` tiles into the
+work buffer, commit_norm on every row (it writes c in place and the f16 copy), the 5 k/v products as tiles over the
+f16 rows, k_norm, RoPE and the cells with commit_store. The tiles give prod()'s bits row by row (design A1, section
+"Many-row products"), and commit_norm and commit_store run a CTA per row as before, so every ring cell and tag is the
+one the 32-row calls write.
+
+Measured (`kern_draft_tests commitspeed`, graph, median of 7; the time of the commit graph; fc's tiles 128 x 64, the
+pass's default, against prod_rows' default 64 x 128):
+
+| rows | 32-row calls | one pass | one pass, fc 64 x 128 |
+| --- | --- | --- | --- |
+| 64 | 173.1 us | 229.0 (fc as draft_prod_rows 199.2) | 236.9 |
+| 128 | 323.6 | 239.0 | 247.9 |
+| 256 | 642.4 | 364.4 | 378.5 |
+| 512 | 1,326.5 | 505.7 | 524.2 |
+| 1,024 | 3,006.8 | 1,208.3 | 1,295.4 |
+| 2,048 | 6,060.5 | 2,312.3 | 2,414.6 |
+| 2,080 | 5,990.0 | 2,292.5 | 2,512.6 |
+
+At 2,048 rows fc alone takes 1,612 / 1,469 / 1,445 us on the tile shapes 1 / 2 / 3 and the pass with it 2,314 /
+2,181 / 2,346; the 5 k/v products alone 423 / 460 / 577 (an earlier, slower session: fc 2,696 / 2,252 / 2,317, k/v
+537 / 635 / 736, the pass 3.63 ms with fc on shape 1 and 3.22 on shape 2). So fc runs on shape 2 (128 x 64) and k/v on
+the default. The engine (`kRingPassMin`) runs the pass
+from 4 calls' worth of rows (128) and keeps the 32-row calls below.
+
+Bits: `kern_draft_tests commit` commits the same rows (fixture taps times a factor per row) both ways into two ring
+sets and compares every byte of the cells and tags: 2,080 rows with 2,063 live at position 5,000 (ring wrap), 2,048 /
+2,047 at 0, 1,024 / 1,000, 256 / 200, 128 / 100 (tiles), 128 / 128 and 64 / 33 (fc as draft_prod_rows), 64 / 64 and
+2,048 with the tile shapes 1 to 3, 32 / 17 (the draft_commit path): 11 of 11 equal.
+
+### A many-row window's commit (lever 68d, 2026-12-24, branch pr-q68d)
+
+A wide copy round (and any many-row window of 64 or 128 rows) committed its rows as 32-row `draft_commit` slices,
+each with its live count (`Control::dcn`) and the accept's `ring_end`. `draft_commit_rows` takes `ring_end` now (the
+store kernel's gate, as in `draft_commit`), and the engine's 128-row graphs commit in one pass with all live rows
+(`Control::dc_n`); the 64-row graphs keep the slices.
+
+Measured (`kern_draft_tests windowspeed`, graphs, 21 rounds of one launch of each form, interleaved, median; one slot,
+the last 9 live rows past `ring_end`; cold: each launch after a 96 MB memset, so none of the commit's ~26 MB of weights
+sits in the 24 MiB L2, as in a round, where the head and the accept run before the commit):
+
+| graph, live rows | slices, cold L2 | one pass, cold | slices, warm L2 | one pass, warm |
+| --- | --- | --- | --- | --- |
+| 64, 33 | 187.1 us | 233.5 | 101.7 | 229.2 |
+| 64, 48 | 203.1 | 237.4 | 117.9 | 233.2 |
+| 64, 64 | 216.8 | 243.1 | 135.2 | 232.9 |
+| 128, 65 | 346.4 | 263.0 | 193.4 | 234.8 |
+| 128, 80 | 357.2 | 263.8 | 210.0 | 238.7 |
+| 128, 96 | 359.0 | 257.3 | 229.4 | 241.1 |
+| 128, 112 | 374.1 | 259.6 | 240.8 | 240.6 |
+| 128, 128 | 388.7 | 259.5 | 259.2 | 242.1 |
+
+So a 128-row round's commit takes 83-129 us less (the round policy fills the bucket, so mostly near 128 live rows);
+at 64 rows the slices stay faster. The slices without `ring_end` (the read's commit) time as the slices with it.
+With a warm L2 the slices at 65-96 live rows beat the pass (each slice reads part of the weights from L2); a round
+never has them there. The 68b table's 32-row calls (each form timed alone, back to back) sit between the two.
+
+Bits: `kern_draft_tests commit` (and `windowspeed`) also commits as a window does, the slices on one pair of rings
+and the pass on another of a ring set of its own, with ring ends per slot: 128 rows with 128 / 65 / 100 live rows,
+kept 77 / 65 / 1 (positions from 1,990, 300, 2,040: ring wraps); two slots in one window (113 live, rows 0..59 and
+60..127, kept 31 and 50; 128 live, 64 and 64 all kept); 64 rows with 64 live kept 40, and 47 live over two slots, the
+second kept 0. Every kv byte and tag equal, the cells set as many as the kept live rows: 7 of 7.
+
 ## Kernels (one round, per layer)
 
 conv_addnorm (the previous half's output conv, residual add, norm; layer 0: embed_norm, which also writes the RoPE
@@ -535,8 +859,8 @@ thinking tokens per prompt, 1,905 first drafts):
 
 - The drafter is not worse while thinking than its calibration says: kept share by q, inside the thinking, 0.31 ->
   0.26, 0.50 -> 0.39, 0.62 -> 0.51, 0.75 -> 0.68, 0.88 -> 0.80, 0.97 -> 0.96 - the same as Basalt's own table for its
-  DFlash 2 windows (0.32 / 0.50 / 0.64 / 0.75 / 0.85 / 0.93, spec 11 2.6). The 16-bit drafter (NIBBLER_DRAFT16=1)
-  gives the same numbers as the fast one (first draft equal to the target's argmax 65.5 % against 64.9 %).
+  DFlash 2 windows (0.32 / 0.50 / 0.64 / 0.75 / 0.85 / 0.93, spec 11 2.6). The 16-bit drafter (then NIBBLER_DRAFT16=1, removed
+  2026-12-22) gives the same numbers as the fast one (first draft equal to the target's argmax 65.5 % against 64.9 %).
 - The limit is the text: at T 1 the target's own argmax equals its draw only 71.3 % of the time while thinking; the
   drafter's first draft equals the target's argmax 66.6 % of the time and its draw 55.6 %. The same prompt greedy
   (C++, 1,500 tokens): first draft kept 76 %, 3.07 tokens per round, 108 tok/s while thinking (sampled: 2.22, 84).
@@ -556,17 +880,19 @@ thinking tokens per prompt, 1,905 first drafts):
   the selector's second candidate in 28.6 % of the first drafts it rejects, so the first position would hold 68.3 %
   instead of 55.6 % (three candidates: 74.3 %).
 
-## Tests (`tests/kern/draft`, `kern_draft_tests [all|check|wide|speed|speed4|hot [N]|hotsel|dump <file>]`)
+## Tests (`tests/kern/draft`, `kern_draft_tests [all|check|wide|speed|speed4|hot [N]|many [N]|hotsel|rows|rowspeed|commit|commitspeed|windowspeed|dump <file>]`)
 
 `hotsel` (no model files): `draft_hot_select` on random rows full of ties (coarse grids, +0 / -0, rows of one value)
 at T = 1,024 .. 247,936 and n_live, against a CPU sort; `draft_hot_pick` on the same rows (T >= 65,536) from chunk keys
 made on the host, with extras on some rows, against the CPU order and against draft_hot_select given the same extras;
-then both speeds. `dump <file>`: the round outputs (h,
+also with script groups that differ per slot; then both speeds. `dump <file>`: the round outputs (h,
 candidates, head values, g, path, drafts, q) of fixed cases for the 16-bit drafter with the screen, the fast drafter
 and the fast drafter with the hot vocabulary, 1 and 4 slots, ring wrap and window cut; two builds' files compare bit
 for bit.
 
-39 checks (wide: only the three 8/16-slot checks; speed4: only the fast drafter's speeds). Wide passes (M8), for the
+58 checks in `check` (2026-12-24; wide: only the three 8/16-slot checks; speed4: only the fast drafter's speeds;
+commit: the 18 of section "Many-row commit" (11 and the 7 window commits of lever 68d), commitspeed: those and the
+speeds, windowspeed: those and the window commit's speeds). Wide passes (M8), for the
 16-bit drafter, with the screen and for the fast drafter: each of 16 slots alone equals its row in a 16-slot pass,
 an 8-slot pass, a 5-slot pass and a 16-slot pass with n_live 11 equal their rows of it, bit for bit. The fast path: screen candidates and drafts 28/28, tensor-core
 attention drafts >= 26/28 (h <= 5e-2), NVFP4 drafter h rel. RMS <= 0.35 (measured 0.21-0.23) and drafts >= 24/28
@@ -575,6 +901,9 @@ engine and prints drafts kept per block, per-slot agreement, loop AL and mean q 
 joined by commas run with one model load and end with the pooled numbers. `hot [N]` (also in `all`, N = 98304): the
 hot screen's candidates all lie in the set, its ids ascend, wide passes are bit-identical, whole rounds with lever
 18b's forms on and off are bit-identical (section "The hot screen, o, q|k|v and kp at 33-64 rows"), then both speeds.
+`many [N]` (N = 131072): whole rounds at 9..16 slots with lever 20f's forms on and off, bit for bit (on the N-id hot
+screen and on a 16,384-id one where extras win places), then both forms' speeds A B B A in one process (section "9..16
+slots").
 `think_probe <0|1|2> gen|all7 [tokens] [temp] [dump]` runs the speed test's think-then-code prompts through the
 engine (Generator with the A13 rule, or 7 drafts every round) and splits tok/s, drafts offered / kept and the kept
 share by draft slot and q bin into thinking and answer (section above). `batch_probe` (M8) runs 16 coding tasks

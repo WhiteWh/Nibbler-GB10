@@ -108,9 +108,10 @@ struct ServerProcess {
 std::optional<ServerProcess> server_on_port(int port);
 
 // What this process holds of the memory the GPU uses, as its own allocations count it (held.h): the arena's device
-// block and mapped allocations (arena.cpp), and what other components note for theirs (the vision tower). Not
-// counted: what CUDA keeps for itself (the context, the modules, graphs), which a process-wide counter (Windows)
-// sees. GET /health reports it, for a --plan beside the server on Linux (server_on_port). Thread-safe.
+// block and mapped allocations (arena.cpp), the chunks mapped in reserved ranges (vmm.cpp: the on-demand KV pool),
+// and what other components note for theirs (the vision tower). Not counted: what CUDA keeps for itself (the
+// context, the modules, graphs), which a process-wide counter (Windows) sees. GET /health reports it, for a --plan
+// beside the server on Linux (server_on_port). Thread-safe.
 void note_held(int64_t device_bytes, int64_t pinned_bytes);   // negative when freed
 Held held();
 
@@ -131,6 +132,12 @@ Result<SystemMemory> system_memory();
 // Linux: affinity to one of the cores with the highest cpu_capacity (hard: Linux has no soft form), and a nice value
 // of -5 where the process is allowed one (it is not by default; the thread then keeps its priority).
 Result<int> pin_launch_thread(int preferred_logical = 19);
+
+// For a thread that a pinned launch thread started (the start's helpers: the side file's hash, the fault-in and
+// pinning threads, the reader threads): the cores the launch thread had before pin_launch_thread. Linux copies the
+// creator's affinity into every new thread, so without this they all share the launch thread's one core. Windows:
+// nothing to do (a thread's CPU sets are its own; new threads take the process default).
+void unpin_helper_thread();
 
 // Display-off and suspend gating (S15 checklist 2): Windows calls back on display off/on/dim and on
 // suspend/resume; gpu_allowed() is false from display-off or suspend until display-on or resume. The engine

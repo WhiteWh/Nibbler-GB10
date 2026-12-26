@@ -28,6 +28,7 @@
 #include "src/engine/batch.h"
 #include "src/engine/cache.h"
 #include "src/engine/core.h"
+#include "src/engine/disk_store.h"
 #include "src/engine/gate_pass.h"
 #include "src/model/geometry.h"
 #include "src/engine/generate.h"
@@ -50,6 +51,11 @@ constexpr int kDefaultSnapshots = -1;
 // a 104K document then reads 6K tokens instead of all of it (README "Snapshots along long reads").
 constexpr int kDefaultSnapStride = 8192;
 
+// The automatic slice's server default (lever 22, README "The automatic slice"): off, as every new speed option (the
+// user's rule): an agent's stream a person watches would pause beside a long read. `--agent-slice-ms 600`, the slice
+// that took 8 agents' first token from 18.5 to 4.0 s (README "Many readers behind writers"), turns it on.
+constexpr double kAgentSliceMs = 0;
+
 // Ultra mode's defaults (README "Ultra mode", docs/LEVERS.md U1): lossy acceptance of a greedy row's draft in its
 // top 3 with at least a tenth of the best's probability (the Nibbler-Ultra fork's setting; +5.6 % one request, +11-13 %
 // four and eight, 2026-12-22).
@@ -64,6 +70,10 @@ constexpr double kUltraAcceptSampledAlpha = 0.1;
 // plan works from what Windows says, and a machine can still have less than it says (2026-12-18: a 128 GB machine
 // with an 80 GiB share failed at the first kernel after the pinned allocations with 64 snapshots and ran with 32).
 constexpr int kMemoryRetries = 2;
+
+// The disk store (README "Disk store") reads and writes through the host tier's blocks. Without --host-cache-gib it
+// takes this much: a 128K-token kv8 conversation with its 4 snapshots (1.82 GiB) fits, and so do the stop's copies.
+constexpr double kDiskHostTierGib = 2;
 
 // The core's options for the server's settings (Engine::open and Engine::plan).
 engine::CoreOptions core_options(const Settings& s) {
@@ -86,31 +96,27 @@ engine::CoreOptions core_options(const Settings& s) {
     // --tables-gpu is the 64 GB machines' start (docs/memory.md): there the share has well under 1 GiB to spare, so the
     // two defaults that cost room, wide copy rounds (+0.49 GiB at one slot) and Key16 (5.3 % of the pool's tokens),
     // stay off unless asked for.
-    const char* tg = std::getenv("NIBBLER_TABLES_GPU");
-    const bool tight = s.tables_gpu || (tg && std::string_view(tg) == "1");
-    o.prompt_r16 = server_default(s.prompt_r16, "NIBBLER_PROMPT_R16", 1);
-    o.prompt_hc2 = server_default(s.prompt_hc2, "NIBBLER_PROMPT_HC2", 1);
-    // --hc2-level: the level prompt_hc2 runs when it is on (NIBBLER_PROMPT_HC2=0 still turns it off)
-    if (s.hc2_level > 0 && o.prompt_hc2 != 0) {
-        const char* e = std::getenv("NIBBLER_PROMPT_HC2");
-        if (o.prompt_hc2 > 0 || !(e && std::string_view(e) == "0")) o.prompt_hc2 = s.hc2_level;
-    }
-    // the kernel forms of 2026-12-21 (on, the same bits): the settings turn them off; -1 leaves them to the variables
-    if (s.prompt_qfuse >= 0) o.prompt_qfuse = s.prompt_qfuse;
-    o.k8_tma = s.k8_tma;
-    o.expert_sc5 = s.expert_sc5;
-    o.sel8 = s.sel8;
-    o.pick_parts = s.pick_parts;
-    o.prompt_gdnc = server_default(s.prompt_gdnc, "NIBBLER_PROMPT_GDNC", 1);
-    if (s.prompt_k4x2 >= 0) o.prompt_k4x2 = s.prompt_k4x2;   // else NIBBLER_PROMPT_K4X2 (on by default)
-    o.prompt_a16 = server_default(s.prompt_a16, "NIBBLER_PROMPT_A16", 1);   // acts only with kv8
-    o.wide = server_default(s.copy_wide, "NIBBLER_COPY_WIDE", tight ? 0 : 128);
-    if (s.host_cache_gib >= 0) o.host_cache_gib = s.host_cache_gib;   // else NIBBLER_HOST_CACHE_GIB (off)
+    const bool tight = s.tables_gpu;
+    // The 8-bit prompt path's gated forms (docs/LEVERS.md 39): always on in the server, a NIBBLER_PROMPT_* variable
+    // that is set decides its form instead (the tests, nibbler-run and the quality gate select them so); a16 acts
+    // only with kv8, and without dense_w4 (--no-w4) the path and its forms are off (core.cpp configure)
+    o.prompt_r16 = server_default(-1, "NIBBLER_PROMPT_R16", 1);
+    o.prompt_hc2 = server_default(-1, "NIBBLER_PROMPT_HC2", 1);
+    o.prompt_gdnc = server_default(-1, "NIBBLER_PROMPT_GDNC", 1);
+    // prompt_k4x2 stays -1: the core's own default is on (NIBBLER_PROMPT_K4X2=0 off)
+    o.prompt_k4x1 = s.prompt_k4x1;        // its one-term form (Ultra mode, off by default)
+    o.prompt_a16 = server_default(-1, "NIBBLER_PROMPT_A16", 1);   // acts only with kv8
+    o.wide = s.copy_wide >= 0 ? s.copy_wide : tight ? 0 : 128;
+    o.host_cache_gib = std::max(0.0, s.host_cache_gib);
+    if (!s.kv_disk_dir.empty() && o.host_cache_gib <= 0) o.host_cache_gib = kDiskHostTierGib;
     o.qsa_key16 = server_default(s.qsa_key16, "NIBBLER_QSA_KEY16", tight ? 0 : 1);
-    if (s.tables_gpu) o.tables_gpu = 1;   // else -1: NIBBLER_TABLES_GPU decides (off by default)
+    o.tables_gpu = s.tables_gpu;
+    o.kv_on_demand = s.kv_on_demand;      // the KV pool's memory on demand (off by default)
     o.ngram_ssd = s.ngram_ssd;            // the n-gram table on the SSD (off by default)
     o.ngram_cache_mib = s.ngram_cache_mib;
+    o.ngram_bits = s.ngram_bits;          // the n-gram table in 5 or 4 bits (0: NIBBLER_NGRAM_BITS, else as stored)
     o.gdn16 = s.gdn16;                    // 16-bit GDN state (Ultra mode, off by default)
+    o.head3 = s.head3;                    // the head's screen in 3 bits (off by default)
     if (s.prompt_k8_min >= 0) o.prompt_k8_min = s.prompt_k8_min;   // else NIBBLER_PROMPT_K8_MIN / 4,096
     // stage-2 groups: the gated set (core.h kStageServe) with kv8, the server's default since 2026-12-20 (docs/LEVERS.md
     // 40; serve_stage2() applies NIBBLER_KV8 when the setting leaves it to the variable), unless NIBBLER_STAGE2 /
@@ -134,7 +140,6 @@ engine::CoreOptions core_options(const Settings& s) {
     o.chunk_parts = o.slots > 1;
     o.drafter = geom::G::has_dflash;   // models without a DFlash 2 drafter: prompt-lookup drafts only
     o.multi_draft = o.slots > 1 && o.drafter;
-    o.block_verify = s.block_verify;   // lever 67: exact, off by default
     // Ultra mode (README "Ultra mode"): the master switch with its defaults, each tuning -1 = default, 0 = off
     if (s.ultra) {
         o.ultra_accept_k = s.ultra_accept_k >= 0 ? s.ultra_accept_k : kUltraAcceptK;
@@ -145,6 +150,9 @@ engine::CoreOptions core_options(const Settings& s) {
         // 16-bit GDN state (U10): within the KLD runs' error bars, -31.5 MB per slot and snapshot, rounds -2 to -7 %
         // with several requests; --no-gdn16 (0) keeps the 32-bit state
         if (s.gdn16 < 0) o.gdn16 = 1;
+        // one-term expert activations in long reads, but for a token's weightiest experts (U27, U29): MoE block -12 to
+        // -15 % per 8K or 16K chunk; --no-prompt-k4x1 (0) keeps two
+        if (s.prompt_k4x1 < 0) o.prompt_k4x1 = 1;
     }
     return o;
 }
@@ -257,8 +265,13 @@ struct Request {
     bool cache = true;                       // RequestSpec::cache_prompt
     std::vector<int32_t> prediction;         // RequestSpec::prediction, at most the context's length
     std::vector<int32_t> unnumbered;         // RequestSpec::unnumbered
+    std::vector<int32_t> views;              // RequestSpec::views
     std::shared_ptr<const chat::CallNames> names;   // RequestSpec::call_names
     bool names_now = false;
+    RequestSpec::GrammarSpec grammar;               // RequestSpec::grammar (README "Grammar masks")
+    bool think_open = false;                        // RequestSpec::think.thinking, also without ThinkControl
+    bool one_call = false;                          // RequestSpec::one_call, where the Generator can follow it
+    bool watched = true;                            // RequestSpec::watched (lever 22: the automatic slice)
     Sink* sink = nullptr;
     std::atomic<bool> cancel{false};
     Clock::time_point submitted;
@@ -311,7 +324,18 @@ public:
         r->prediction.assign(spec.prediction.begin(),
                              spec.prediction.begin() + std::min<ptrdiff_t>(std::ssize(spec.prediction), settings_.max_context));
         r->unnumbered.assign(spec.unnumbered.begin(), spec.unnumbered.end());   // drawn from the prompt, so it fits
+        r->views.assign(spec.views.begin(), spec.views.end());
         r->names = spec.call_names, r->names_now = spec.call_names_now;
+        // structured output: the device masks rows only with the stage-2 head; a request the engine cannot keep inside
+        // its grammar is refused rather than answered unconstrained
+        if (spec.grammar.program) {
+            if (!masks_) return std::unexpected(Error{"structured output needs the stage-2 head (masked rows); this engine runs without it"});
+            if (spec.grammar.start == RequestSpec::GrammarSpec::Start::on_trigger &&
+                (spec.grammar.trigger < 0 || spec.grammar.trigger >= engine::kVocab))
+                return std::unexpected(Error{"structured output: the grammar's trigger id is out of range"});
+            r->grammar = spec.grammar;
+            r->think_open = spec.think.thinking;
+        }
         if (think_control_ && spec.think.thinking) {
             engine::ThinkConfig& t = r->think;
             t.thinking = true;
@@ -321,6 +345,10 @@ public:
             t.close.assign(spec.think.close.begin(), spec.think.close.end());
             t.after.assign(spec.think.after.begin(), spec.think.after.end());
         }
+        // the Generator knows where the thinking ends only through ThinkControl; without it a </tool_call> inside
+        // an open thinking would end the request
+        r->one_call = spec.one_call && (!spec.think.thinking || r->think.thinking);
+        r->watched = spec.watched;
         r->sink = sink;
         r->submitted = Clock::now();
         {
@@ -392,9 +420,12 @@ private:
             if (!engine::gate_pass(*core_, gate_ref, out, core_->max_context(), &err)) std::fprintf(stderr, "gate pass: %s\n", err.c_str());
         n_ctx_ = std::min(core_->max_context(), core_->kv_tokens());
         dense_w4_ = (core_->stage2() & engine::kStageDenseW4) != 0;
+        masks_ = core_->masks();
         cache_ = std::make_unique<engine::ConvCache>(*core_);
+        if (!settings_.kv_disk_dir.empty()) open_disk(o);
         const bool ultra_gdn16 = settings_.ultra && o.gdn16 > 0;
-        if (o.ultra_accept_k > 0 || o.ultra_accept_sampled_k > 0 || ultra_gdn16) {
+        const bool ultra_k4x1 = settings_.ultra && o.prompt_k4x1 > 0 && core_->prompt_k8();   // nothing to do without K8 chunks
+        if (o.ultra_accept_k > 0 || o.ultra_accept_sampled_k > 0 || ultra_gdn16 || ultra_k4x1) {
             std::string u;
             if (o.ultra_accept_k > 0)
                 u += std::format("lossy acceptance (greedy rows keep a draft in their top {} with p >= {:g} x the best's)",
@@ -403,32 +434,33 @@ private:
                 u += std::format("{}lossy acceptance of sampled rows (top {}, p >= {:g} x the best's)",
                                  u.empty() ? "" : ", ", o.ultra_accept_sampled_k, o.ultra_accept_sampled_alpha);
             if (ultra_gdn16) u += std::format("{}16-bit GDN state", u.empty() ? "" : ", ");
+            if (ultra_k4x1) u += std::format("{}one-term experts in long reads", u.empty() ? "" : ", ");
             std::printf("engine: ultra mode: %s\n", u.c_str());
         } else if (settings_.ultra) {
             std::printf("engine: ultra mode on with every Ultra lever off\n");
         }
-        if (o.block_verify)
-            std::printf("engine: block verification of sampled drafts (the drafted block's kept length decided jointly; "
-                        "exact)\n");
         engine::BatchConfig bc;
         bc.snap_stride = o.snap_stride;   // core_options: the setting, else NIBBLER_SNAP_STRIDE, else 8,192
         if (bc.snap_stride > 0 && core_->prompt_chunk() > 0)
             std::printf("engine: snap_stride %d (snapshots every %d tokens of a long read, and at the cached prefix's end)\n",
                         bc.snap_stride, (bc.snap_stride + core_->prompt_chunk() - 1) / core_->prompt_chunk() * core_->prompt_chunk());
-        // prompt work between two decode rounds (README "Many readers behind writers"): the setting, else
-        // NIBBLER_PROMPT_SLICE_MS, else 0 (one chunk part per round)
-        bc.prompt_slice_ms = settings_.prompt_slice_ms;
-        if (bc.prompt_slice_ms < 0) {
-            const char* e = std::getenv("NIBBLER_PROMPT_SLICE_MS");
-            bc.prompt_slice_ms = e && *e ? std::atof(e) : 0.0;
-        }
-        bc.prompt_slice_ms = std::clamp(bc.prompt_slice_ms, 0.0, 60000.0);
+        // prompt work between two decode rounds (README "Many readers behind writers"); 0: one chunk part per round
+        bc.prompt_slice_ms = std::clamp(settings_.prompt_slice_ms, 0.0, 60000.0);
         if (bc.prompt_slice_ms > 0)
             std::printf("engine: prompt_slice_ms %.0f (while others write, a prompt read goes on for up to %.0f ms "
                         "between two decode rounds)\n",
                         bc.prompt_slice_ms, bc.prompt_slice_ms);
+        // the automatic slice (lever 22, README "The automatic slice"): the same, only while no writer is watched
+        bc.agent_slice_ms = std::clamp(settings_.agent_slice_ms < 0 ? kAgentSliceMs : settings_.agent_slice_ms, 0.0, 60000.0);
+        if (bc.agent_slice_ms > bc.prompt_slice_ms)
+            std::printf("engine: agent_slice_ms %.0f (while no writing request is watched, a prompt read goes on for up "
+                        "to %.0f ms between two decode rounds; a chat's rounds never wait for it)\n",
+                        bc.agent_slice_ms, bc.agent_slice_ms);
         // the cross-request copy corpus (README "Copy corpus"; off by default)
         bc.copy_corpus_mib = std::clamp(settings_.copy_corpus_mib, 0, 4096);
+        // read ahead (docs/LEVERS.md 54, README "Read ahead"): on by default, NIBBLER_READ_AHEAD=0 off
+        const char* ra = std::getenv("NIBBLER_READ_AHEAD");
+        bc.read_ahead = !(ra && ra[0] == '0');
         batch_ = std::make_unique<engine::Batch>(*core_, cache_.get(), bc);
         if (const engine::CopyCorpus* c = batch_->corpus())
             std::printf("engine: copy corpus %.0f MiB (%lld tokens of earlier requests' new prompt text and replies as "
@@ -436,15 +468,26 @@ private:
                         static_cast<double>(c->memory()) / 1048576.0, static_cast<long long>(c->capacity()));
         batch_->set_routes(&routes_);
         trace_.open();
+        publish();   // before ready: the server reads the context size from the first status, once
         ready.set_value(std::string());
+        bool ahead_ran = false;   // read ahead since the last request: the trace counts that time as idle
         for (;;) {
             std::vector<std::shared_ptr<Request>> fresh;
             bool woke = false;
             trace_.top(false);
             {
                 std::unique_lock lock(mu_);
+                if (incoming_.empty() && !quit_ && !batch_->busy() && batch_->ahead_pending()) {
+                    // nothing to do but read ahead (README "Read ahead"): one chunk part, then look for requests again
+                    lock.unlock();
+                    std::string e;
+                    if (!batch_->ahead_step(&e)) std::fprintf(stderr, "engine: %s\n", e.c_str());
+                    ahead_ran = true;
+                    continue;
+                }
                 if (incoming_.empty() && !batch_->busy()) {
                     lock.unlock();
+                    core_->kv_trim();   // on-demand KV memory: free pages' memory goes back while nothing runs
                     publish();
                     lock.lock();
                     if (quit_ && incoming_.empty()) break;
@@ -454,7 +497,8 @@ private:
                 fresh.assign(incoming_.begin(), incoming_.end());
                 incoming_.clear();
             }
-            if (woke) trace_.top(true);
+            if (woke || ahead_ran) trace_.top(true);
+            ahead_ran = false;
             for (auto& r : fresh) add(r);
             trace_.before_step(batch_->rounds());
             if (batch_->busy()) {
@@ -466,9 +510,44 @@ private:
             publish();
             trace_.end(*core_, *batch_);
         }
+        if (disk_) {   // the stop: the cached conversations to the disk store, after the last request
+            const auto t0 = Clock::now();
+            std::string note;
+            cache_->disk_save(&note);
+            std::printf("engine: disk store: %s in %.2f s\n", note.c_str(),
+                        std::chrono::duration<double>(Clock::now() - t0).count());
+            std::fflush(stdout);
+        }
         batch_.reset();
         cache_.reset();
+        disk_.reset();
         core_.reset();
+    }
+
+    // The disk store (README "Disk store"): its folder's index; the fingerprint names everything a stored KV page and
+    // snapshot depend on, so a file made by another model, side file, form or server version is deleted here.
+    void open_disk(const engine::CoreOptions& o) {
+        if (!cache_->host_enabled()) {
+            std::printf("engine: disk store off: it needs the snapshot pool and the host tier\n");
+            return;
+        }
+        const auto t0 = Clock::now();
+        const std::string fp = std::format("nibbler {}; format {}; checkpoint {}; drafter {}; {}", settings_.version,
+                                           engine::kDiskVersion, engine::model_identity(o.model_dir),
+                                           core_->has_drafter() ? engine::model_identity(o.drafter_dir) : std::string("none"),
+                                           core_->cache_fingerprint());
+        const engine::DiskLayout layout{core_->host_block_bytes(), core_->host_k16_bytes(), core_->snapshot_bytes()};
+        const double gib = std::clamp(settings_.kv_disk_gib, 0.0, 65536.0);
+        std::string err;
+        disk_ = engine::DiskStore::open(settings_.kv_disk_dir, fp, layout,
+                                        static_cast<uint64_t>(gib * 1024.0 * 1024.0 * 1024.0), &err);
+        if (!disk_) {
+            std::printf("engine: disk store off: %s\n", err.c_str());
+            return;
+        }
+        cache_->set_disk(disk_.get());
+        std::printf("engine: disk store %s: %s, up to %.1f GiB (%.2f s)\n", settings_.kv_disk_dir.c_str(),
+                    disk_->note().c_str(), gib, std::chrono::duration<double>(Clock::now() - t0).count());
     }
 
     void add(const std::shared_ptr<Request>& r) {
@@ -484,10 +563,22 @@ private:
         cfg.max_tokens = r->max_tokens;
         cfg.n_ctx = n_ctx_;
         cfg.think = r->think;
+        cfg.one_call = r->one_call;
         cfg.prediction = std::move(r->prediction);
         cfg.unnumbered = std::move(r->unnumbered);
+        cfg.views = std::move(r->views);
         // a forced call's name (README "Call names"): the device's masked rows need the stage-2 head
         if (r->names && !r->names->empty() && core_->masks()) cfg.names = r->names, cfg.names_now = r->names_now;
+        // structured output (README "Grammar masks"): the program and where it starts
+        if (r->grammar.program) {
+            using S = RequestSpec::GrammarSpec::Start;
+            cfg.grammar = r->grammar.program;
+            cfg.grammar_start = r->grammar.start == S::after_think  ? engine::GrammarStart::after_think
+                                : r->grammar.start == S::on_trigger ? engine::GrammarStart::on_trigger
+                                                                    : engine::GrammarStart::now;
+            cfg.grammar_trigger = r->grammar.trigger;
+            cfg.grammar_think = r->think_open;
+        }
         // the server samples with speculative sampling (design A14, the user's choice 2026-12-08: about +7 % in think
         // mode, a seed no longer repeats the text); NIBBLER_SPEC=match brings back seed-exact output
         cfg.spec = std::getenv("NIBBLER_SPEC") ? -1 : 1;
@@ -495,6 +586,7 @@ private:
         b.route_tag = r->id;
         b.salt = r->salt;
         b.cache = r->cache;
+        b.watched = r->watched;
         r->fin.prompt_tokens = static_cast<int32_t>(r->ids.size());
         const auto t0 = Clock::now();
         b.cancelled = [r] { return r->cancel.load(std::memory_order_relaxed); };
@@ -609,6 +701,10 @@ private:
             s.cache.host_restores = c.host_restores;
             s.cache.divergences = c.divergences, s.cache.divergence_tokens_lost = c.divergence_tokens_lost;
             s.cache.divergence_last_at = c.divergence_last_at, s.cache.divergence_last_ideal = c.divergence_last_ideal;
+            s.cache.ahead_reads = c.ahead_reads, s.cache.ahead_tokens = c.ahead_tokens, s.cache.ahead_hits = c.ahead_hits;
+            s.cache.ahead_used = c.ahead_used, s.cache.ahead_cancelled = c.ahead_cancelled;
+            s.cache.ahead_dropped = c.ahead_dropped;
+            if (batch_) s.cache.ahead_ms = batch_->ahead_ms(), s.cache.ahead_part_max_ms = batch_->ahead_part_max_ms();
         }
         s.dense_w4 = dense_w4_;
         std::lock_guard lock(snap_mu_);
@@ -625,6 +721,7 @@ private:
     server::RouteLog routes_;   // the model view (GET /api/routes): filled by the batch while someone reads it
     std::unique_ptr<engine::Core> core_;
     std::unique_ptr<engine::ConvCache> cache_;
+    std::unique_ptr<engine::DiskStore> disk_;   // --kv-disk-dir (null: off)
     std::unique_ptr<engine::Batch> batch_;
     int n_ctx_ = 0;
     uint64_t round_ = 0;
@@ -640,6 +737,7 @@ private:
     mutable std::mutex snap_mu_;
     StatusSnapshot snap_;
     bool dense_w4_ = true;   // the side file in use (set once after Core::open): StatusSnapshot::dense_w4
+    bool masks_ = false;     // Core::masks() (set once after Core::open, before submit can run): structured output works
 };
 
 }  // namespace

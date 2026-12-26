@@ -16,22 +16,22 @@
 // 8t..8t+7 then 32+8t..39+8t, so a lane's B fragments of both mma of a step are one 16-byte load. Scales: one byte
 // per 32 values, in value order.
 //
-// Forms (MoeLayer::a8form): the gate+up product is always the above. h and the down product:
-// - H4 (default): h = f16(silu(c g) (c u)) as int8 with a power-of-two scale per 32 values: 2^k = the smallest power
-//   of two >= amax / 127 (amax of the f16 values), code = RN(h 2^-k) clamped to +-127 (the gate emulation's kAfI8G,
-//   tests/gate README "h forms"), scale byte k + 127 (127 for an all-zero block). Down weights: int8 with a power of
-//   two per 32 values, transcoded in registers (as the emulation's wfake_i8): w = code s16 (exact), 2^e = the
-//   smallest power of two >= amax / 127 of the 32 values, weight = RN(w 2^-e) clamped. Product: s8 x s8 m16n8k32
-//   per 32-value block (the integer sum exact), then acc = fma(dot 2^e_w, 2^k_h, acc) in f32, blocks ascending
-//   (one rounding per block: the scaling is exact).
-// - E1: h as MXFP8, down as gate+up (over the quality budget; for comparison).
-// - E2: h as f16 by slot / pair, down on the A16 kernels.
+// The gate+up product is always the above. h and the down product (form H4):
+// - h = f16(silu(c g) (c u)) as int8 with a power-of-two scale per 32 values: 2^k = the smallest power of two >=
+//   amax / 127 (amax of the f16 values), code = RN(h 2^-k) clamped to +-127 (the gate emulation's kAfI8G, tests/gate
+//   README "h forms"), scale byte k + 127 (127 for an all-zero block). Down weights: int8 with a power of two per 32
+//   values, transcoded in registers (as the emulation's wfake_i8): w = code s16 (exact), 2^e = the smallest power of
+//   two >= amax / 127 of the 32 values, weight = RN(w 2^-e) clamped. Product: s8 x s8 m16n8k32 per 32-value block
+//   (the integer sum exact), then acc = fma(dot 2^e_w, 2^k_h, acc) in f32, blocks ascending (one rounding per block:
+//   the scaling is exact).
+// (Forms E1, h as MXFP8 with the down as gate+up, and E2, h as f16 with the A16 down, were removed 2026-12-22.)
 #pragma once
 
 namespace a8 {
 
-constexpr int kH4 = 0, kE1 = 1, kE2 = 2;   // = MoeLayer::a8form
-constexpr int kK4 = 3;                      // MoeLayer::a4 (k4x2, prompt kernel only; below "k4x2")
+constexpr int kH4 = 0;   // the prompt kernel's FORM: MoeLayer::a8 (W4A8, h and down int8)
+constexpr int kK4 = 3;   // MoeLayer::a4 = 1 (k4x2, prompt kernel only; below "k4x2")
+constexpr int kK1 = 4;   // MoeLayer::a4 = 2 (k4x1: one term a column, tiles of kBN1 columns; prompt kernel only)
 
 constexpr int kBN = 64, kNI = 8, kST = 4, kU = 2, kLA = kST - kU;
 constexpr int kABytes = 8 * 512, kBBytes = kBN * 64, kStage = kABytes + kBBytes;
@@ -251,6 +251,12 @@ __global__ void __launch_bounds__(256) xq_kernel(const uint16_t* xh, int ldx, in
 // stored (codes and E4M3 block scales of the checkpoint, K3 fragment order), per K step term 0's mma then term 1's
 // into one accumulator, steps ascending; the epilogue multiplies by weight_scale_2 s. Row form: moe.h moe_a4_row_bytes.
 constexpr int kA4X = moe_a4_row_bytes(kMoeHidden), kA4H = moe_a4_row_bytes(kMoeInner);   // 2,304 and 576 bytes
+// k4x1: one term per column. A row has half the bytes, so a tile of twice the columns fits the same stages and scale
+// slots. A pair with weight MoeLayer::two_min or more keeps two terms: columns 2 i and 2 i + 1 (term 0, term 1), whose
+// products one lane holds, so the epilogue adds them. Column list entry = the pair, both columns with kTwo.
+constexpr int kBN1 = 2 * kBN;
+constexpr int kTwo = 1 << 30;
+constexpr int kA1X = moe_a4_row_bytes(kMoeHidden, 1), kA1H = moe_a4_row_bytes(kMoeInner, 1);   // 1,152 and 288 bytes
 
 // D += A B, A = 16 weight rows (codes, scales sa: lane 4g row g's 4 block bytes, lane 4g + 1 row g + 8's), B = 8 columns
 // (b0 values 8t.., b1 values 32 + 8t.. of the step; scales sb: lane 4g column g's 4 block bytes). K = 64.
@@ -285,7 +291,13 @@ __device__ __forceinline__ void k4_residual(uint32_t c, float q, float& v0, floa
     v1 = __fmaf_rn(-f.y, q, v1);
 }
 
-// x -> k4x2 rows, one CTA per row: thread i = values 8 i .. 8 i + 7 (step i / 8; a 16-value block is lanes i, i ^ 1).
+// The block magnitudes k4x1 tries for x, times the block's largest (README "k4x1"): one term has no second to repair a
+// poor grid, and the E2M1 grid of the largest value is not the best one for the other 15. The least squared error wins.
+__device__ __forceinline__ constexpr float k1_try(int k) { return k == 0 ? 1.f : k == 1 ? 0.9375f : k == 2 ? 1.0625f : 1.4375f; }
+
+// x -> k4x2 rows (ONE = false: both terms in a row) or k4x1 rows (ONE: row 2 r = term 0, searched, row 2 r + 1 = term 1
+// on its error), one CTA per row: thread i = values 8 i .. 8 i + 7 (step i / 8; a 16-value block is lanes i, i ^ 1).
+template <bool ONE>
 __global__ void __launch_bounds__(256) xq4_kernel(const uint16_t* xh, int ldx, int ncap, const int* n_live, float s,
                                                   float r6, uint8_t* xq) {
     ptx::pdl_trigger();
@@ -302,6 +314,7 @@ __global__ void __launch_bounds__(256) xq4_kernel(const uint16_t* xh, int ldx, i
         v[2 * p] = f.x, v[2 * p + 1] = f.y;
     }
     uint8_t* row = xq + static_cast<size_t>(r) * kA4X;
+    static_assert(kA4X == 2 * kA1X);
     uint32_t kb[2];
 #pragma unroll
     for (int term = 0; term < 2; ++term) {
@@ -310,10 +323,32 @@ __global__ void __launch_bounds__(256) xq4_kernel(const uint16_t* xh, int ldx, i
         for (int p = 0; p < 8; ++p) a = fmaxf(a, fabsf(v[p]));
         a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
         float q, inv;
-        kb[term] = k4_scale(a, s, r6, q, inv);
-        const uint32_t c = e2m1x4(__fmul_rn(v[0], inv), __fmul_rn(v[1], inv), __fmul_rn(v[2], inv), __fmul_rn(v[3], inv)) |
-                           e2m1x4(__fmul_rn(v[4], inv), __fmul_rn(v[5], inv), __fmul_rn(v[6], inv), __fmul_rn(v[7], inv)) << 16;
-        *reinterpret_cast<uint32_t*>(row + st * 64 + 16 * (j & 3) + 4 * (j >> 2) + 8 * term) = c;
+        auto codes = [&](float inv) {
+            return e2m1x4(__fmul_rn(v[0], inv), __fmul_rn(v[1], inv), __fmul_rn(v[2], inv), __fmul_rn(v[3], inv)) |
+                   e2m1x4(__fmul_rn(v[4], inv), __fmul_rn(v[5], inv), __fmul_rn(v[6], inv), __fmul_rn(v[7], inv)) << 16;
+        };
+        uint32_t c;
+        if (!ONE || term == 1) {
+            kb[term] = k4_scale(a, s, r6, q, inv);
+            c = codes(inv);
+        } else {
+            float best = 0.f, bq = 0.f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t kbk = k4_scale(__fmul_rn(a, k1_try(k)), s, r6, q, inv), ck = codes(inv);
+                float e = 0.f;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    float r0 = v[2 * p], r1 = v[2 * p + 1];
+                    k4_residual(ck >> (8 * p), q, r0, r1);
+                    e = __fmaf_rn(r1, r1, __fmaf_rn(r0, r0, e));
+                }
+                e += __shfl_xor_sync(0xffffffffu, e, 1);
+                if (k == 0 || e < best) best = e, kb[0] = kbk, c = ck, bq = q;
+            }
+            q = bq;
+        }
+        *reinterpret_cast<uint32_t*>(row + (ONE ? term * kA1X + st * 32 + 8 * (j & 3) : 2 * (st * 32 + 8 * (j & 3)) + 8 * term) + 4 * (j >> 2)) = c;
         if (term == 0)
 #pragma unroll
             for (int p = 0; p < 4; ++p) k4_residual(c >> (8 * p), q, v[2 * p], v[2 * p + 1]);
@@ -325,24 +360,25 @@ __global__ void __launch_bounds__(256) xq4_kernel(const uint16_t* xh, int ldx, i
         w0 |= __shfl_sync(0xffffffffu, kb[0], base + 2 * b) << (8 * b);
         w1 |= __shfl_sync(0xffffffffu, kb[1], base + 2 * b) << (8 * b);
     }
-    if (j == 0) *reinterpret_cast<uint2*>(row + kMoeHidden + (st >> 2) * 32 + (st & 3) * 8) = make_uint2(w0, w1);
+    if (j != 0) return;
+    if constexpr (!ONE) *reinterpret_cast<uint2*>(row + kMoeHidden + (st >> 2) * 32 + (st & 3) * 8) = make_uint2(w0, w1);
+    else *reinterpret_cast<uint32_t*>(row + kMoeHidden / 2 + st * 4) = w0, *reinterpret_cast<uint32_t*>(row + kA1X + kMoeHidden / 2 + st * 4) = w1;
 }
 
 // ---- decode (moe(), 1..32 rows): routed gate+up and down on the jobs of the top-k kernel ------------------------
 // One CTA item = 4 m16 tiles (64 weight rows: for gate+up one 32-unit block of h) of one job, warp w = tile w; every
 // warp runs the whole K for its 16 rows and the job's columns (NI n8 tiles): the same mma sequence per column as the
 // prompt kernel, so the same bits (A1). Weights stream from memory (fragment order, 16 B per lane and step, in
-// double-buffered groups of 4 steps), the 8-bit activations come from L2/L1. FORM (MoeLayer::a8form): H4 h as int8
-// rows and the int8 down; E1 h as MXFP8 rows for the W4A8 down; E2 gate+up stores h as f16 by pair (hq = moe()'s
-// s.h) for the A16 down. SC5 (MoeLayer::sc5): scales = the sc5 codes, ovf = the escape table (sc5.h).
-// Launched as dec_kernel, or for the H4 down at 9..32 rows as dec_dn3_kernel (below).
-template <int NI, bool DOWN, int FORM, bool SC5>
+// double-buffered groups of 4 steps), the 8-bit activations come from L2/L1. Gate+up writes h as int8 rows, the down
+// product runs s8 x s8 (H4). SC5 (MoeLayer::sc5): scales = the sc5 codes, ovf = the escape table (sc5.h).
+// Launched as dec_kernel, or for the down at 9..32 rows as dec_dn3_kernel (below).
+template <int NI, bool DOWN, bool SC5>
 __device__ __forceinline__ void dec_body(const MoeJob* jobs, const int* njobs, const uint8_t* codes, const uint8_t* scales,
                                          const uint8_t* ovf, const float* scale2, const uint8_t* bq, const uint8_t* bs,
                                          uint8_t* hq, uint8_t* hs, void* y, int yf) {
     constexpr int K = DOWN ? kMoeInner : kMoeHidden, S = K / 64, PER = DOWN ? 32 : 16;   // items per job
     constexpr int BROW = DOWN ? kHRow : kXRow, BSC = DOWN ? kHScale : kXScale;
-    constexpr bool I8 = DOWN && FORM == kH4;
+    constexpr bool I8 = DOWN;
     __shared__ uint2 lut[I8 ? kLut8 : 64];
     __shared__ float wmax[4][32];
     ptx::pdl_trigger();
@@ -498,18 +534,6 @@ __device__ __forceinline__ void dec_body(const MoeJob* jobs, const int* njobs, c
                     y_store(y, o, yf, sc * cur[ni][pp]);
                     y_store(y, o + 8, yf, sc * cur[ni][pp + 2]);
                 }
-        } else if constexpr (FORM == kE2) {   // E2: h = f16(silu(c g) (c u)) at unit 8 m16 + g, as the A16 gate+up
-            const float sc = scale2[e];
-            uint16_t* h16 = reinterpret_cast<uint16_t*>(hq);
-#pragma unroll
-            for (int ni = 0; ni < NI; ++ni)
-#pragma unroll
-                for (int pp = 0; pp < 2; ++pp) {
-                    const int c = ni * 8 + 2 * t + pp;
-                    if (c < n)
-                        h16[static_cast<size_t>(jb.pair[c]) * kMoeInner + 8 * m16 + g] =
-                            to_f16(silu(sc * cur[ni][pp]) * (sc * cur[ni][pp + 2]));
-                }
         } else {   // h of units 8 m16 + g: the item is h block mb (step mb / 2 of down's K, half mb % 2, chunk w)
             const float sc = scale2[e];
             float hv[NI][2];
@@ -518,7 +542,7 @@ __device__ __forceinline__ void dec_body(const MoeJob* jobs, const int* njobs, c
 #pragma unroll
                 for (int pp = 0; pp < 2; ++pp) {
                     float h = silu(sc * cur[ni][pp]) * (sc * cur[ni][pp + 2]);
-                    if constexpr (FORM == kH4) h = h16r(h);
+                    h = h16r(h);
                     hv[ni][pp] = h;
                     float a = fabsf(h);
                     a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
@@ -533,14 +557,13 @@ __device__ __forceinline__ void dec_body(const MoeJob* jobs, const int* njobs, c
                 for (int pp = 0; pp < 2; ++pp) {
                     const int c = ni * 8 + 2 * t + pp;
                     const float a = fmaxf(fmaxf(wmax[0][c], wmax[1][c]), fmaxf(wmax[2][c], wmax[3][c]));
-                    const uint32_t b = FORM == kH4 ? i8_code(hv[ni][pp], i8_inv(a))
-                                                   : e4m3x2_from_f32(hv[ni][pp] * (a > 0.f ? mx_inv(mx_k(a)) : 0.f), 0.f) & 0xffu;
+                    const uint32_t b = i8_code(hv[ni][pp], i8_inv(a));
                     const uint32_t pr = b | __shfl_down_sync(0xffffffffu, b, 4) << 8;
                     const uint32_t wd = pr | __shfl_down_sync(0xffffffffu, pr, 8) << 16;
                     if (c < n) {
                         const size_t pq = static_cast<size_t>(jb.pair[c]);
                         if ((g & 3) == 0) *reinterpret_cast<uint32_t*>(hq + pq * kHRow + (mb >> 1) * 64 + w * 16 + 8 * (mb & 1) + g) = wd;
-                        if (w == 0 && g == 0) hs[pq * kHScale + mb] = static_cast<uint8_t>(FORM == kH4 ? i8_byte(a) : mx_byte(a));
+                        if (w == 0 && g == 0) hs[pq * kHScale + mb] = static_cast<uint8_t>(i8_byte(a));
                     }
                 }
             __syncthreads();   // wmax of the next item
@@ -549,22 +572,22 @@ __device__ __forceinline__ void dec_body(const MoeJob* jobs, const int* njobs, c
 }
 // Gate+up at every size and the down product at 1..8 rows: the compiler's register choice (96-168 registers, 3-5
 // CTAs per SM).
-template <int NI, bool DOWN, int FORM, bool SC5>
+template <int NI, bool DOWN, bool SC5>
 __global__ void __launch_bounds__(128) dec_kernel(const MoeJob* jobs, const int* njobs, const uint8_t* codes,
                                                   const uint8_t* scales, const uint8_t* ovf, const float* scale2, const uint8_t* bq,
                                                   const uint8_t* bs, uint8_t* hq, uint8_t* hs, void* y, int yf) {
-    dec_body<NI, DOWN, FORM, SC5>(jobs, njobs, codes, scales, ovf, scale2, bq, bs, hq, hs, y, yf);
+    dec_body<NI, DOWN, SC5>(jobs, njobs, codes, scales, ovf, scale2, bq, bs, hq, hs, y, yf);
 }
-// The H4 down product at 9..32 rows (NI >= 2) with at least 3 CTAs per SM (lever 17, README "Routed grids at decode
+// The down product at 9..32 rows (NI >= 2) with at least 3 CTAs per SM (lever 17, README "Routed grids at decode
 // sizes"): left alone ptxas gives it 128 / 136 / 255 registers at NI = 2 / 3 / 4 (4 / 3 / 2 CTAs per SM); capped at 168
 // it runs 3 per SM and its time falls by about 1 / 4-6 / 7-15 %. At NI = 1 the cap would cost 4 -> 3 CTAs per SM and
 // does not pay.
-template <int NI, int FORM, bool SC5>
+template <int NI, bool SC5>
 __global__ void __launch_bounds__(128, 3) dec_dn3_kernel(const MoeJob* jobs, const int* njobs, const uint8_t* codes,
                                                          const uint8_t* scales, const uint8_t* ovf, const float* scale2,
                                                          const uint8_t* bq, const uint8_t* bs, uint8_t* hq, uint8_t* hs, void* y,
                                                          int yf) {
-    dec_body<NI, true, FORM, SC5>(jobs, njobs, codes, scales, ovf, scale2, bq, bs, hq, hs, y, yf);
+    dec_body<NI, true, SC5>(jobs, njobs, codes, scales, ovf, scale2, bq, bs, hq, hs, y, yf);
 }
 
 }  // namespace a8

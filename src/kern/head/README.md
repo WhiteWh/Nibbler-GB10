@@ -97,7 +97,7 @@ argmax differs 0 of 10,016, top-K 0 / 0 / 2 of 3,360 / 3,328 / 3,328 as before).
 `head_select` k = 16: the drafter's candidates from the high plane), `head2_rescore_ids` (exact z of given ids, same
 bits as the full pass), `head2_full`. Scratch `head2_scratch_bytes()` (1.88 MB).
 
-**Tests** (`kern_head2_tests [all|check|speed|sweep|prof|approx|mask] [rows]`, rows = head_screen rows, default 10016; `mask`: section "Masked rows" below): conversion
+**Tests** (`kern_head2_tests [all|check|speed|sweep|prof|approx|mask|bits] [rows]`, rows = head_screen rows, default 10016; `mask`: section "Masked rows" below; `bits`: "Bitmask rows"): conversion
 vs host reference (all 248,320 rows); logits vs BF16 head (64 rows: max |dz| 0.035, argmax 64/64, KL max 2.3e-5) and
 vs float64 (34 real rows of spec 07: two-plane 0.0041, BF16 0.029); head_screen 10,016 rows K = 1, 20, 32: 0 differ,
 0 fallbacks (rescored per row K = 1 median 3 / max 185, K = 20 median 187 / max 729); per-row K; fallback rows; row
@@ -264,6 +264,12 @@ Speed (`engine_wide_tests profile approx`, serving stage set, head family alone,
 3.10-3.26 ms, 64 rows 2.93 -> 2.48 ms; the whole 128-row round 64.3 -> 61.5-61.7 ms. Rows that ask for logprobs (full
 rows, `exact_full`) do not read y; the screen is computed for them anyway (one product for all rows).
 
+Since 2026-12-23 (docs/LEVERS.md 20d, branch pr-l20b) 33..64 rows run the staged rows kernel of the 17..32-row
+screen below (`rowscore::chains` with the plain epilogue, after `prod_round_rows`), the tiles only above 64 rows:
+`kern_draft_tests rowspeed screen` tiles / staged 1,950 / 1,293 us at 48 rows, 2,012 / 1,378 at 64, 2,199 / 2,431 at
+112, 2,419 / 2,805 at 128. Same y per row (both give prod()'s bits); `engine_wide_tests single approx w64` (22 checks).
+Since lever 20h (below, "Screen maxima in the epilogue") the engine passes `pmax`: above 64 rows 128 x 128 tiles.
+
 ## The screen at 17-32 rows with its chunk maxima (lever 18, 2026-12-22, branch pr-l18)
 
 At 8 at once the round's windows have 17-32 rows, and there the screen ran prod()'s loop (15,520 CTAs, every warp
@@ -285,6 +291,32 @@ us, now 1,400 / 1,639 and 1,362 / 1,365 us (two runs; N = 1..16 unchanged, 1,056
 README "Round tail leftovers"). The staged kernel alone is no faster than prod() at 21-32 rows (`kern_draft_tests
 rowspeed`: 1,119-1,248 / 1,143-1,210 us); in the round prod()'s loop, its 15,520 CTAs reading the rows from L2 for
 every tile, lost far more.
+
+## Screen maxima in the epilogue (lever 20h, 2026-12-23, branch pr-l20h)
+
+In the many-row rounds (`head2_screen_rows`, then `head2(..., screened)` per 32-row slice) every slice ran
+`chunkmax_kernel` over its 32 rows of y (31.8 MB) after the screen had written them: 2 x 80-125 us per round at 64
+rows, 4 x ~117 at 128 (ktrace). Now `head2_screen_rows(..., pmax)` also writes per row the maximum of every 128 ids
+(`kHead2Pieces` = 1,940 floats per row, plain stores: every live row's every piece is written, so nothing needs to
+be initialized), and `head2(..., screened, .., pmax)` takes the chunk maxima from them (`pmax_kernel`: 1,940 floats
+per row instead of 248,320). The epilogues: at 33..64 rows the staged rows kernel with `StoreYMax` (StoreY's stores,
+then the CTA's 8 tiles' maximum per row, as `ScreenMax` does without the atomics); above 64 rows the screen moves from
+`prod_rows`' 64 x 128 tiles to src/kern/prod/tile_core.cuh's 128 x 128 tiles with a whole-tile epilogue
+(`ScreenTileMax`: one job = one piece of 128 ids against every row, the n8 tiles past the live rows skipped).
+
+Bits: y is prod()'s per row in both forms (the staged kernel's and the tiles' guarantee). chunkmax_kernel's warp w
+reduces exactly piece w of the chunk and combines the warps as fmaxf(fmaxf(w0, w1), fmaxf(w2, w3)); pmax_kernel
+combines the four piece maxima in that order. Inside a piece fmaxf runs in another order: the same value up to the
+sign of a zero maximum (a NaN drops out of both), which compares the same, and the maxima are only compared (tau's L,
+the qualifying chunks, collect's skip), as for `ScreenMax`. `kern_head2_tests approx` ("many-row head"): y with pmax
+== y without at 40, 50 and 64 of 64, 100 of 112 and 128 rows, pmax == the maxima of y, and every slice's results,
+full-pass flags, tau and candidate counts bit for bit (382 of 382 rows); `engine_wide_tests single approx` (128-row
+rounds) and `single approx w64`, `batch_probe serve identity 16 32`. `NIBBLER_SCREEN_EPI=0` (tests only) ignores pmax.
+
+`kern_head2_tests approx 512`, median of 7 graphs of 3, without -> with pmax: 64 rows screen 1,404 -> 1,386 us, screen
++ 2 slices 1,910 -> 1,769; 128 rows screen 2,434 -> 2,103, + 4 slices 7,091 -> 6,546; 100 of 128 rows 2,232 -> 1,938,
+6,766 -> 6,338 (the test's random rows send some rows to the full pass, hence the slices' size). In the round:
+src/engine README "Head and drafter screens at 33-128 rows".
 
 ## Screen in 2 or 3 bits (lever 4, 2026-12-21, branch pr-lv4): dropped
 
@@ -338,6 +370,103 @@ takes the top 16 of their exact values, and the 2-bit argmax rank above (p99.9 4
 the drafter's) says the drafts would rarely change, for about -0.25 ms per round. It needs the 2-bit product this
 lever did not build.
 
+## Screen in 3 bits (levers 74 and 87, 2026-12-26, branches pr-b74 and pr-b87; engine option `--head3`, off by default)
+
+Lever 74 asked for a 2-bit screen that rescores every id within a margin of 5-12 logits of the best, instead of a
+fixed count. The recorded rows say no to the margin and to 2 bits; what is left of it is a plain 3-bit copy with C =
+256.
+
+**Rows.** 23,353 real rows that no copy was fitted on: the 11,654 of lever 4 and 11,699 new ones as served (chat and
+agent replies, public code and prose, generated text, wikitext-2, this repo's `src/`; dumped with the serving groups
+and kv8). Exact values in double from the two planes. "C needed" is the screen rank of the worst exact top-20 id.
+
+| copy (E4M3 scales) | MB | rms error of y | C needed: median / p99.9 / max | rank of the argmax, max | rows that lose an exact top-20 id at C = 128 / 256 / 480 |
+|---|---|---|---|---|---|
+| NVFP4, a scale per 16 (served) | 286.1 | 0.27 | 22 / 48 / 80 | 10 | 0 / 0 / 0 |
+| **3-bit, a scale per 32, nearest code** | 206.6 | 0.60 | 25 / 100 / 180 | 16 | 13 / **0** / 0 |
+| 3-bit, error-fed rounding (rank-64 moment) | 206.6 | 0.43 | 23 / 83 / 147 | 8 | 3 / 0 / 0 |
+| 3-bit, error-fed rounding (full moment) | 206.6 | 0.39 | 23 / 63 / 149 | 8 | 2 / 0 / 0 |
+| 2-bit, error-fed rounding (full moment) | 143.0 | 1.11 | 32 / 741 / 2,448 | 97 | 321 / 110 / 46 |
+| 1-bit, error-fed rounding (full moment) | 79.5 | 3.32 | 87 / > 8,192 / > 8,192 | 1,974 | 7,758 / 3,490 / 1,675 |
+
+"Error-fed": the values of a group are rounded one after the other and each one's error is taken back by the later
+ones, weighted by the second moment of the rows (fitted on 103,312 other rows). It halves the error of y, but at 3
+bits it does not make C = 128 complete and at C = 256 the plain copy is complete too, and at 2 bits it still loses ids
+at the 480 the kernels take. So it is not in the build: the 3-bit copy needs no statistics. The plain copy's 180 are
+rows of a document's first token (195 of the 23,353, nearly equal to each other; nothing samples from them); without
+them the largest rank is 155.
+
+**The margin does not work.** The exact 20th value lies 7.35 below the best in the median row and up to 40 in the
+flattest-headed one, so "within m of the best" needs m = 38.7 for these rows, and long before that a row with a flat
+top keeps thousands: at m = 5, 20,110 of the 23,353 rows still miss an id and the largest row already keeps more than
+8,192. Counted from the C-th value instead (what tau does), the 3-bit copy needs 2.09 below its 20th best; m = 2.5
+keeps 148 ids in the mean but 7,473 in the worst row. A fixed count does the same with a bound on the work.
+
+**No proof either.** Cauchy-Schwarz per id (error norm x row norm), with the error along the rows' 128 strongest
+directions computed exactly: NVFP4 leaves 527 ids in the median row (p90 2,123, max 38,427), 3 bits 8,678 (max
+91,161), 2 bits nearly all. "Lighter screen" above said the same of other bounds. The option therefore stays unproven,
+as the served screen is, and is off by default.
+
+**The copy** (`head2_screen3_build`, screen3.cu, 52-104 ms at load): only NVFP4's odd codes, magnitudes 0.5, 1.5, 3
+and 6 times the scale. Their lowest bit is always 1 and is not stored, so four steps of 64 values take three 16-byte
+words per lane instead of four, and step 3's three free bits sit in the empty bits of steps 0-2: the kernels get the
+4-bit words back with two or three logic operations per word (`code_words`, src/kern/prod/prod_core.cuh). The products
+see the same f16 values as an NVFP4 matrix with these numbers, so their sums are the same bits: `kern_head2_tests
+approx3` compares every kernel with that matrix. 1-16 rows run prod_core's loop, 17-64 the staged rows
+(rows_core.cuh), 65-128 the 128 x 128 tensor-core tiles (tile_core.cuh, lever 87), with NVFP4's epilogues.
+
+**Tau at C = 256.** tau's threshold was the C-th largest of the 485 chunk maxima. At 256 of 485 it is so low that 52 %
+of the rows have more than the 2,048 ids above it that the kernel can rank, and those rows took the full pass. It now
+starts at the 128th maximum (486 ids in the median, 2,056 at most) and goes down 32 at a time until C ids are there:
+7.6 % of the rows need a second pass, 1.1 % a third. For C <= 128 it is one pass at rank C, as before.
+
+**Speed** (2026-12-26, lever 87, branch pr-b87; real rows, k = 20, us per head call: screen, tau, collect, rescore,
+rank; the variants one after the other in changing order, 0.3 s of rest before each, median of 5, spread below 1 %;
+rows live / rows of the launch):
+
+| rows | 1 | 4 | 8 | 16 | 32 | 48 / 64 | 64 / 64 | 80 / 128 | 100 / 128 | 128 / 128 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| NVFP4, C = 128 (served) | 1,052 | 1,069 | 1,099 | 1,244 | 1,367 | 1,594 | 1,732 | 2,003 | 2,352 | 2,578 |
+| 3-bit, C = 256 | 790 | 803 | 836 | 995 | 1,166 | 1,442 | 1,639 | 2,080 | 2,471 | 2,761 |
+| difference | -262 | -266 | -263 | -249 | -201 | -152 | -93 | **+77** | **+119** | **+183** |
+| (3-bit, staged rows above 64 rows: lever 74) | | | | | | | | 2,516 | 2,948 | 3,426 |
+
+So a round of up to 16 rows is about 0.25 ms (1.5 % of 17-18 ms) shorter, one of 33-64 rows up to 0.15 ms, and a wide
+copy round with 65-128 rows 0.1-0.2 ms longer. In the engine (`engine_wide_tests profile approx`, the head family of one
+decode window, one run each) 32 rows take 1.19 instead of 1.36 ms, 64 rows 1.73 instead of 1.71 and 128 rows 3.07
+instead of 2.78, +0.4 % of that window's 69 ms: too little for a speed test to see. Above 64 rows the screen alone takes
+NVFP4's time (1,874 against 1,907 us at 128: there the math decides, not the bytes); what is left is the second 128 ids
+rescored per row (4 slices of 32 rows: 1,000 against 737 us). Lever 74 had read +685 us at 64 rows and +1,953 at 128:
+back-to-back runs on a hot GPU, whose clock falls to 1.6-1.95 GHz under these products.
+
+**Tile shapes (lever 87).** Every shape gives the staged rows' y and maxima bit for bit. 65-128 rows: 128 x 128 (2 x 4
+warps) with two K steps per barrier and 4 stages 2,761 us per head call at 128 rows, one step 2,759 (4 stages) and 2,825
+(3 stages); at 100 rows 2,471, 2,570 and 2,572, at 80 rows 2,080, 2,166 and 2,167: two steps. 33-64 rows: 256 x 64
+tiles take the staged rows' time at 64 rows (1,144 us for the screen both) and more at 40 (1,013 against 968), so the
+staged rows stay. A group of 4 K steps is three vectors per lane and its last step reads all three, so the tiles keep the
+codes outside the K-step stages, in a ring of two groups (src/kern/prod README "3-bit codes").
+
+**A margin below the 20th best, measured and not built (lever 87).** tau could be the larger of the C-th best y and the
+row's 20th best (a greedy row: its best) minus m. On 23,296 of the rows the 20th best needs m = 2.35 and the best m =
+2.68, so m = 3 loses nothing and leaves 163 of the 256 ids in the mean, 4 for a greedy row: 128 / 100 / 80 rows then take
+2,604 / 2,338 / 1,960 us (+26 / -14 / -43 against NVFP4), 64 rows 1,547, 8 rows 824. That is another 0.1-0.2 % of a wide
+round for a second unproven condition, so it is not in the build.
+
+**What it costs in quality.** Nothing on these rows: every exact top-20 id is among the 256 in each of the 23,353, so
+the sampler (top-k <= 20) sees the same ids and values, bit for bit. A row outside the study can lose one: 0 of 23,353
+puts the rate below about 1 in 7,800 rows (95 %), most likely one of the last of the 20 (the argmax was never below
+rank 16). The gate's KLD cannot show it, because score mode and logprob requests always read the exact head (`exact_full`). The
+sampler never takes more than the 20 best, so the longer list changes nothing else.
+
+**Lever 4's speed bound, corrected.** It put a 3-bit copy at 222 MB (a scale per 16) and saw no gain at 16-32 rows.
+With a scale per 32 the copy has 206.6 MB, and the head call is 0.25 / 0.2 ms shorter at 16 / 32 rows.
+
+**U26 (3 bits for 32K hot ids, 1 bit for the rest; Ultra list): does not work either.** 96.2 MB, but 41 % of the rows
+have a cold id in their exact top 20 (hot: the 32,768 most frequent ids of the top 24 of 25,829 other rows) and 4.7 %
+a cold argmax. With the 1-bit part error-fed (instead of the lever's rotation), 4,381 / 1,813 / 606 of the 23,353 rows
+lose a top-20 id at C = 128 / 256 / 480, and the exact argmax comes as low as rank 464. With the lowest 32K ids as the
+hot ones: 6,213 / 2,572 / 1,010.
+
 ## Masked rows (`kHead2Masked`, 2026-12-22, branch pr-toolmask, GitHub issue #16)
 
 Why: the forced tool call's name (src/engine README "Call names") must be one of the offered names, so the head of
@@ -371,3 +500,52 @@ A second run the same day: 203 ids +42.4 / -127.4 / -61.5 us, 2,048 ids +169.2 /
 32 (the GPU was busy with other work, so the base moved by up to 120 us between runs). A name's list is up to a few
 hundred ids (203 at most for six real names, src/chat README), so its cost is within the noise; 2,048 ids (only from
 many tools sharing long prefixes) cost about 0.11-0.17 ms per head call.
+
+## Bitmask rows (`kHead2Bits`, `kHead2BitsFull`, 2026-12-22, branch pr-gram-engine, docs/LEVERS.md 45)
+
+Why: structured output (src/engine README "Grammar masks") restricts a row to the ids its grammar allows, and a
+grammar often allows more than a list holds (any string character: most of the vocabulary). Such a row comes as a
+bitmask: `full_rows[j] == kHead2Bits` (or `kHead2BitsFull`, a row that wants logprobs) and `bits` given, bit (v & 31)
+of word v >> 5 of row j set = id v allowed (7,760 words, `kHead2BitsLd`). prep copies the row's words into the
+scratch (the engine's buffer is mapped host memory; the later kernels then read device memory), so the scratch grows
+by 32 x 31,040 B (993 KB, 2.87 MB in all).
+
+- **kHead2Bits: screened within the mask.** The screen (pass 1's high plane, or the approximate head's NVFP4 screen)
+  still runs for all rows as one product. tau_kernel then remakes the row's 485 chunk maxima over its allowed ids only
+  (`masked_maxima`: a warp per chunk, the chunk's 16 words passed round, a word without an allowed id skipped by the
+  whole warp), gathers only allowed ids, and takes tau = the K-th largest lower bound among them; collect takes only
+  allowed ids and skips chunks without one; rescore and rank are those of a screened row. The threshold rule stays
+  exact over the allowed ids: K allowed ids have lo >= tau, so each of the K best allowed ids by z has up >= z >= tau
+  and is collected. The approximate head keeps its meaning too (the C best screened allowed ids, rescored). More than
+  2,048 candidates (a mask whose allowed ids crowd into fewer chunks than K, or a near-constant row) run the full pass.
+- **kHead2BitsFull and the fallback: the full pass with every other id at -inf** (full_kernel, after the approximate
+  head's tau cut), so head.cu's selection gives argmax, top-K, lse and top_logprob of the distribution over the allowed
+  ids, exactly. A screened bitmask row's lse and top_logprob are NaN, as a screened row's (the engine asks for
+  logprobs with kHead2BitsFull).
+- **Other rows keep their bits**: prep reads `bits` only for a bitmask row, every other kernel branches on the row's
+  own flag, and the masked list rows (`kHead2Masked`) are unchanged.
+
+`kern_head2_tests bits` (2026-12-22, 32 real rows; GPU shared with other agents' work that day): 10 bitmask rows (random
+masks of 90 / 50 / 5 % of the ids, 2,100 random ids, 3 ids, 3,000 ids in 6 neighbouring chunks, every id but the row's
+argmax, every id; two of them kHead2BitsFull) beside rows 6 and 20 full and 20 free rows, k = 20, on the exact head and
+on the approximate head (C = 128, exact_full, as served): every id given is allowed and carries the full pass's z: 0
+bad; top-20 == the exact full pass restricted to the mask in 10 of 10 rows on both heads (required on the exact head
+and for the full-pass rows; the approximate head's screened rows met it too); full-pass rows: lse within 3e-7 of
+float64, top_logprob == z - lse, every other id -inf: 0 differ; screened rows' lse NaN; the full pass exactly for the
+two BitsFull rows and the clustered mask; an all-ones mask == no mask (bits); the same bits twice and for the row alone
+(n = 1); the 20 other rows bit-identical to a call without bits: 0 differ. Cost (graph of 6 calls, best of 5,
+approximate head C = 128, the words from mapped host memory as in the engine), one bitmask row against none:
+
+| N | no mask | 50 % | 5 % | 3 ids | logprobs row: no mask | logprobs row: 50 % |
+|---|---|---|---|---|---|---|
+| 1 | 1,156.2 us | 1,274.4 (+118.2) | 1,246.6 (+90.3) | 1,216.3 (+60.0) | 6,300.8 | 6,244.5 (-56.3) |
+| 4 | 1,234.5 | 1,269.5 (+34.9) | 1,257.3 (+22.8) | 1,221.5 (-13.1) | 6,299.3 | 6,679.0 (+379.8) |
+| 32 | 1,897.5 | 1,718.1 (-179.4) | 1,710.5 (-187.1) | 1,693.5 (-204.0) | 6,544.1 | 6,193.8 (-350.2) |
+
+The base moved by up to 0.3 ms between columns (other work on the GPU), so a bitmask row costs about 0.1 ms or less
+per head call: tau_kernel's chunk maxima over the mask (one block reads the row's 1 MB of screen values, words without
+an allowed id skipped) and prep's copy of 31 KB. A first run before the skips (every value read, every chunk gathered
+when fewer than K chunks hold an allowed id) measured +29 to +87 us for 50 % / 5 % and +61 to +144 us for 3 ids. A
+logprobs row costs the full pass with or without a mask (the mask adds nothing measurable). Not measured: a mask
+whose allowed ids crowd into fewer chunks than K yet number more than 2,048 runs the full pass (~5 ms); token ids
+follow merge order, not spelling, so a grammar's sets rarely crowd so.

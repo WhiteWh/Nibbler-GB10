@@ -21,20 +21,6 @@
 #   start-nibbler.ps1 -PromptChunk 16384  long prompts in 16K chunks (maybe 1-2 % faster reading, ~1.2 GB more GPU memory)
 #   start-nibbler.ps1 -NoKv8           the conversation cache in 16-bit (--no-kv8; the server's default since 2026-12-20 is
 #                                      8-bit codes: long prompts read faster, 1.86x the tokens, writing about the same)
-#   start-nibbler.ps1 -NoPromptR16     prompts on the 8-bit path (4,096 tokens and more, -PromptK8Min) keep the model's
-#                                      inner streams in 32-bit while read (--no-prompt-r16; the server's default since
-#                                      2026-12-20 is 16-bit: ~5 % faster reading, numbers change slightly)
-#   start-nibbler.ps1 -NoPromptHc2     those prompts' hyper-connection reads on the older kernels (--no-prompt-hc2; the
-#                                      server's default since 2026-12-20 is the faster ones, with 16-bit streams)
-#   start-nibbler.ps1 -NoPromptGdnc    prompts on the 8-bit path read with the exact token-by-token GDN scan
-#                                      (--no-prompt-gdnc; the server's default since 2026-12-20 is the chunked form on
-#                                      tensor cores: ~4-5 % faster reading, numbers change slightly)
-#   start-nibbler.ps1 -NoPromptK4x2    prompts on the 8-bit path run the routed experts' inputs in 8-bit
-#                                      (--no-prompt-k4x2; the server's default since 0.4.2 is two 4-bit terms:
-#                                      ~4-5 % faster reading, numbers closer to 16-bit)
-#   start-nibbler.ps1 -NoPromptA16     prompts on the 8-bit path attend in the exact form (--no-prompt-a16; the server's
-#                                      default since 2026-12-20 is 16-bit q and weights with -Kv8: ~1-2 % faster reading
-#                                      at 32K, numbers change slightly; without -Kv8 it does nothing)
 #   start-nibbler.ps1 -PromptK8Min 0   prompts of this many tokens and more read on the 8-bit path (--prompt-k8-min;
 #                                      default 4096, 0: every prompt): short prompts read 10-20 % faster, writing
 #                                      about the same
@@ -49,6 +35,9 @@
 #   start-nibbler.ps1 -PromptSliceMs 600  while other requests write, a prompt read goes on for up to this many ms
 #                                      between two of their rounds (--prompt-slice-ms; 0: one chunk part per round, the
 #                                      default): many agents with long prompts get their first tokens sooner
+#   start-nibbler.ps1 -AgentSliceMs 600  the same, but only while no writing request is watched (--agent-slice-ms; off
+#                                      by default, 600 recommended for machines that serve coding agents): agents'
+#                                      reads get it, a chat's stream never waits
 #   start-nibbler.ps1 -HostCacheGib 8  keep conversations the GPU cache evicts in this many GiB of Windows RAM (pinned,
 #                                      taken at start; --host-cache-gib; 0 off): a later turn copies them back instead
 #                                      of reading the prompt again, the same tokens
@@ -61,45 +50,57 @@
 #   start-nibbler.ps1 -NgramSsd        for 64 GB machines: the 19 GiB n-gram table stays in the checkpoint files on the
 #                                      SSD behind a page cache (--ngram-ssd; -NgramCacheMib N, default 1024): about 18 GB
 #                                      less Windows RAM, writing about 9 % and long reads about 15 % slower, the same tokens
+#   start-nibbler.ps1 -NgramBits 4     the n-gram table in 5 or 4 bits (--ngram-bits; default 8, as stored): 12.5 or
+#                                      10.7 instead of 19.1 GiB of Windows RAM (with -TablesGpu: of the GPU share), the same
+#                                      speed, the text changes slightly; not with -NgramSsd; installed:
+#                                      settings.json "ngramBits": 4
+#   start-nibbler.ps1 -KvOnDemand      the conversation cache takes GPU memory as conversations need it instead of its
+#                                      whole size at start (--kv-on-demand; default off): ~16 GiB less at start with
+#                                      the automatic cache, the same tokens; installed: settings.json "kvOnDemand": true
+#   start-nibbler.ps1 -Head3           the output head's first pass over all tokens in 3 bits instead of 4 (--head3;
+#                                      default off): ~80 MB less GPU memory, ~0.25 ms less per written round (new
+#                                      text about 1.5 % faster); installed: settings.json "head3": true
 #   start-nibbler.ps1 -Snapshots 8     the snapshot pool's entries (--snapshots; resume points of the conversation
 #                                      cache, 74.4 MiB of pinned RAM each; 0 none); -1: auto (the default)
-#   start-nibbler.ps1 -NoK8Tma         the kernel forms of 2026-12-21 back to the ones before them, for a machine where a
-#   start-nibbler.ps1 -NoQfuse         new kernel misbehaves (the same tokens, reads 1-3 % slower each): --no-k8-tma,
-#   start-nibbler.ps1 -Hc2Level 2      --no-qfuse, --hc2-level 2, --sel8 v1, --no-pick-parts (writing beyond 256K
-#   start-nibbler.ps1 -Sel8 v1         tokens of context); installed: settings.json "k8Tma": false, "qfuse": false,
-#   start-nibbler.ps1 -NoPickParts     "hc2Level": 2, "sel8": "v1", "pickParts": false
 #   start-nibbler.ps1 -Ultra           Ultra mode (--ultra): speed levers that change the written text a little (lossy
 #                                      draft acceptance on greedy requests); default off;
 #                                      installed: settings.json "ultra": true
-#   start-nibbler.ps1 -BlockVerify     block verification of sampled drafts (--block-verify; exact, default off);
-#                                      installed: settings.json "blockVerify": true
+#   start-nibbler.ps1 -Ultra -UltraAccept 3,0.1 -UltraAcceptSampled 0  Ultra mode's acceptance, top K and probability
+#                                      ratio A, for greedy and for sampled requests (--ultra-accept,
+#                                      --ultra-accept-sampled; 0 off; the server's 3,0.1); installed: settings.json
+#                                      "ultraAccept": "3,0.1", "ultraAcceptSampled": "0"
 #   start-nibbler.ps1 -CopyCorpusMib 64  earlier requests' new prompt text and replies as lookup drafts for later ones
 #                                      (--copy-corpus N MiB, 1..4096; exact; default 0, off: a timing side channel
 #                                      between the server's users); installed: settings.json "copyCorpusMib": 64
-#   start-nibbler.ps1 -NoSc5           the routed experts' block scales as loaded instead of 5-bit codes (--no-sc5; the
-#                                      same tokens, ~4 % more expert bytes per round; the server's default is the
-#                                      codes); installed: settings.json "sc5": false
+#   start-nibbler.ps1 -KvDiskDir "$env:LOCALAPPDATA\Nibbler\kv-cache"  keep the cached conversations across a
+#                                      restart (--kv-disk-dir; off by default: it stores what users wrote; the folder is
+#                                      made readable by you alone): the stop writes them, the first turn after a start
+#                                      reads its conversation back instead of the whole prompt; -KvDiskGib N the most
+#                                      the folder holds (--kv-disk-gib; the server's 8); installed: settings.json
+#                                      "kvDiskDir", "kvDiskGib"
 # Installed by installer\install.ps1 (bin\nibbler.exe next to this script): that nibbler.exe, the model files in
 # models\, the defaults from settings.json (the options above still win), the log in logs\nibbler-<port>.log.
 # settings.json keys, as the Nibbler app's settings page writes them: port, ctx, slots, listen, apiKey, kvGib, w4File,
 # w4 (false: --no-w4, no side file; absent or true: the side file is used),
 # modelDir (the folder that holds the checkpoint's files when they are not in models\qwen4-nvfp4: --model-dir),
 # promptK8 ("on"/"off"), alias, images (false: --no-vision), imageMaxPixels, imageCacheMib, imageFetch (false:
-# --no-image-fetch), thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists), buildInfo,
+# --no-image-fetch), imageFetchPrivate (true: --image-fetch-private, pictures from the local network too),
+# unknownCallsAsText (true: --unknown-calls-as-text), thinkingLoop, answerRoom, allowedHosts and trustedOrigins (lists),
 # promptChunk (16384: long prompts in 16K chunks, ~1.2 GB more GPU memory; absent or 0: the server's 8,192), kv8 (true:
-# the conversation cache as 8-bit codes), promptR16 (false: long prompts' inner streams in 32-bit, --no-prompt-r16;
-# on by default since 2026-12-20, as promptHc2, promptGdnc, promptA16 and qsaKey16), promptHc2 (false:
-# --no-prompt-hc2), promptGdnc (false: --no-prompt-gdnc), promptK4x2 (false: --no-prompt-k4x2; on by default),
-# promptA16 (false: --no-prompt-a16), promptK8Min (tokens, --prompt-k8-min;
-# absent: the server's 4,096), copyWide (rows, --copy-wide; 0 off; absent: the server's 128), snapStride (tokens,
-# --snap-stride; 0 off; absent: the server's 8,192), promptSliceMs (ms, --prompt-slice-ms; absent or 0: the server's default), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
+# the conversation cache as 8-bit codes; on by default since 2026-12-20, as qsaKey16), promptK8Min (tokens,
+# --prompt-k8-min; absent: the server's 4,096), copyWide (rows, --copy-wide; 0 off; absent: the server's 128), snapStride (tokens,
+# --snap-stride; 0 off; absent: the server's 8,192), promptSliceMs (ms, --prompt-slice-ms; absent or 0: the server's default), agentSliceMs (ms, --agent-slice-ms; 600
+# recommended for coding agents; absent or 0: off), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
 # qsaKey16 (false: --no-qsa-key16), tablesGpu (true: --tables-gpu, experimental, for 64 GB machines), ngramSsd (true:
-# --ngram-ssd) and ngramCacheMib (MiB, --ngram-cache-mib; with ngramSsd only), gdn16 (true: --gdn16, Ultra mode),
-# snapshots (entries, --snapshots; absent: auto); the kernel forms of 2026-12-21, on by default: k8Tma, qfuse and
-# pickParts (false: --no-k8-tma, --no-qfuse, --no-pick-parts), hc2Level (2: --hc2-level 2), sel8 ("v1": --sel8 v1);
-# ultra (true: --ultra, Ultra mode; absent or false: off); blockVerify (true: --block-verify; false:
-# --no-block-verify); copyCorpusMib (MiB, --copy-corpus; absent or 0: off); sc5 (false: --no-sc5; on by default);
-# a key that is absent leaves the server default.
+# --ngram-ssd) and ngramCacheMib (MiB, --ngram-cache-mib; with ngramSsd only), ngramBits (5 or 4: --ngram-bits; not with ngramSsd), gdn16 (true: --gdn16, Ultra mode),
+# promptK4x1 (true: --prompt-k4x1, Ultra mode; false: --no-prompt-k4x1),
+# snapshots (entries, --snapshots; absent: auto); ultra (true: --ultra, Ultra mode; absent or false: off), ultraAccept
+# and ultraAcceptSampled ("K,A" or "0", with ultra only: --ultra-accept, --ultra-accept-sampled; absent: the server's
+# 3,0.1); copyCorpusMib (MiB, --copy-corpus; absent or 0: off); kvDiskDir (a folder, --kv-disk-dir; absent or empty:
+# off) and kvDiskGib (GiB, --kv-disk-gib; absent: the server's 8); kvOnDemand (true: --kv-on-demand; absent or false:
+# off); head3 (true: --head3; absent or false: off); a key that is absent leaves the server default. Keys of
+# options the server no longer has are ignored: promptR16, promptHc2, promptGdnc, promptK4x2, promptA16, k8Tma, qfuse,
+# pickParts and sc5 (those forms are always on), lateSystemAsUser, buildInfo, hc2Level, sel8 and blockVerify.
 param(
     [string]$Build = '',        # a folder under build\; empty: the newest build that has bin\nibbler.exe
     [int]$Port     = 8085,
@@ -120,21 +121,6 @@ param(
     [switch]$Kv8,               # the conversation cache as 8-bit codes (--kv8, the server's default since 2026-12-20):
                                 # long prompts read faster, writing about the same; installed: settings.json "kv8": true
     [switch]$NoKv8,             # the conversation cache in 16-bit (--no-kv8); installed: settings.json "kv8": false
-    # The prompt options and Key16 are on by default since 2026-12-20: the -No switches (settings.json false) turn them
-    # off; the plain switches (settings.json true) say on explicitly, as older servers needed
-    [switch]$PromptR16,         # long prompts keep the hyper-connection streams in 16-bit (--prompt-r16): faster reading,
-                                # slightly other numbers; the server's default
-    [switch]$NoPromptR16,       # those streams in 32-bit (--no-prompt-r16); installed: settings.json "promptR16": false
-    [switch]$PromptHc2,         # with 16-bit streams: those prompts' hyper-connection reads run the faster kernels
-                                # (--prompt-hc2); the server's default
-    [switch]$NoPromptHc2,       # the older hc kernels (--no-prompt-hc2); installed: settings.json "promptHc2": false
-    [switch]$PromptGdnc,        # prompts read with the GDN scan in chunked form on tensor cores (--prompt-gdnc); the
-                                # server's default
-    [switch]$NoPromptGdnc,      # the exact token-by-token scan (--no-prompt-gdnc); installed: settings.json "promptGdnc": false
-    [switch]$NoPromptK4x2,      # prompts' routed experts with 8-bit inputs, not two 4-bit terms (--no-prompt-k4x2;
-                                # the server's default is on); installed: settings.json "promptK4x2": false
-    [switch]$PromptA16,         # with kv8: prompts' attention with 16-bit q and weights (--prompt-a16); the server's default
-    [switch]$NoPromptA16,       # the exact attention form (--no-prompt-a16); installed: settings.json "promptA16": false
     [int]$PromptK8Min = -1,     # prompts of this many tokens and more read on the 8-bit path (--prompt-k8-min; 0: every
                                 # prompt); -1: the server's default (4,096); installed: settings.json "promptK8Min"
     [int]$CopyWide = -1,        # wide copy rounds: 0 off, 64 or 128 rows (--copy-wide); -1: the server's default (128);
@@ -143,41 +129,42 @@ param(
                                 # server's default (8,192); installed: settings.json "snapStride"
     [double]$PromptSliceMs = -1,  # prompt work between two decode rounds in ms (--prompt-slice-ms; 0: one chunk part);
                                 # -1: the server's default (0); installed: settings.json "promptSliceMs"
+    [double]$AgentSliceMs = -1, # the same while no writer is watched (--agent-slice-ms; 600 recommended for coding
+                                # agents); -1: the server's default (off); installed: settings.json "agentSliceMs"
     [double]$HostCacheGib = -1, # host tier of the conversation cache in GiB of Windows RAM (--host-cache-gib); 0 off,
                                 # -1: the server's default (off); installed: settings.json "hostCacheGib"
+    # Key16 is on by default since 2026-12-20: -NoQsaKey16 (settings.json false) turns it off; the plain switch
+    # (settings.json true) says on explicitly, as older servers needed
     [switch]$QsaKey16,          # decode selects from a 16-bit copy of the attention index keys (--qsa-key16): faster
                                 # writing at long context, same tokens; the server's default
     [switch]$NoQsaKey16,        # no 16-bit copy (--no-qsa-key16): 5 % more tokens in the cache; installed: settings.json
                                 # "qsaKey16": false
+    [switch]$KvOnDemand,        # the KV pool's memory mapped as conversations need it (--kv-on-demand; default off);
+                                # installed: settings.json "kvOnDemand": true
     [int]$Snapshots = -1,       # snapshot pool entries (--snapshots; 0 none); -1: auto; installed: settings.json "snapshots"
     [switch]$TablesGpu,         # the lookup tables in the GPU share instead of pinned Windows RAM (--tables-gpu):
                                 # experimental, for 64 GB machines; installed: settings.json "tablesGpu": true
     [switch]$NgramSsd,          # the n-gram table on the SSD behind a page cache (--ngram-ssd); installed: settings.json
                                 # "ngramSsd": true
     [int]$NgramCacheMib = 0,    # its page cache in MiB (--ngram-cache-mib, 64..65536); 0: the server's 1024
+    [int]$NgramBits = 0,        # the n-gram table in 5 or 4 bits (--ngram-bits; lossy); 0: the server's 8;
+                                # installed: settings.json "ngramBits": 4
     [switch]$Gdn16,             # the GDN state in 16 bits (--gdn16; Ultra mode, lossy); installed: settings.json "gdn16": true
     [switch]$NoGdn16,           # the 32-bit GDN state also under Ultra mode (--no-gdn16); settings.json "gdn16": false
-    # The kernel forms of 2026-12-21 are on by default and give the same tokens; the -No switches (settings.json false)
-    # go back to the forms before them on a machine where one misbehaves
-    [switch]$K8Tma,             # long prompts' 8-bit dense products on TMA-fed tiles (--k8-tma); the server's default
-    [switch]$NoK8Tma,           # the tiles before them (--no-k8-tma); installed: settings.json "k8Tma": false
-    [switch]$Qfuse,             # the GDN scan and attention write the 8-bit rows themselves (--qfuse); the server's default
-    [switch]$NoQfuse,           # a quantization pass reads them back (--no-qfuse); installed: settings.json "qfuse": false
-    [int]$Hc2Level = 0,         # the hyper-connection kernels' level with -PromptHc2 (--hc2-level 2 or 3); 0: the
-                                # server's (3); installed: settings.json "hc2Level"
-    [ValidateSet('', 'v3', 'v1')][string]$Sel8 = '',  # long prompts' 8-bit attention kernel (--sel8); empty: the
-                                # server's (v3); installed: settings.json "sel8"
-    [switch]$PickParts,         # deep decode windows pick in several blocks per row (--pick-parts); the server's default
-    [switch]$NoPickParts,       # one block per row (--no-pick-parts); installed: settings.json "pickParts": false
+    [switch]$PromptK4x1,        # long reads with one-term expert activations (--prompt-k4x1; Ultra mode, lossy); settings.json "promptK4x1": true
+    [switch]$NoPromptK4x1,      # off also under Ultra mode (--no-prompt-k4x1); settings.json "promptK4x1": false
+    [switch]$Head3,             # the output head's first pass in 3 bits (--head3; default off); settings.json "head3": true
     [switch]$Ultra,             # Ultra mode (--ultra; lossy speed levers, default off); installed: settings.json "ultra": true
     [switch]$NoUltra,           # Ultra mode off (--no-ultra), over settings.json
-    [switch]$BlockVerify,       # block verification of sampled drafts (--block-verify; exact, default off);
-                                # installed: settings.json "blockVerify": true
-    [switch]$NoBlockVerify,     # off (--no-block-verify), over settings.json
+    [string]$UltraAccept = '',  # with Ultra mode: its acceptance's top K and ratio A as "K,A", "0" off (--ultra-accept);
+                                # empty: settings.json "ultraAccept", else the server's 3,0.1
+    [string]$UltraAcceptSampled = '',  # the same for sampled requests (--ultra-accept-sampled); settings.json
+                                # "ultraAcceptSampled"
     [int]$CopyCorpusMib = -1,   # the copy corpus in MiB (--copy-corpus, 1..4096; 0 off; exact; a timing side channel
                                 # between users); -1: settings.json "copyCorpusMib", else the server's (off)
-    [switch]$Sc5,               # the routed experts' block scales as 5-bit codes (--sc5); the server's default
-    [switch]$NoSc5,             # the scales as loaded (--no-sc5; the same tokens); installed: settings.json "sc5": false
+    [string]$KvDiskDir = '',    # the disk store's folder (--kv-disk-dir): conversations kept across a restart; empty:
+                                # settings.json "kvDiskDir", else off
+    [double]$KvDiskGib = 0,     # the most it holds in GiB (--kv-disk-gib); 0: settings.json "kvDiskGib", else the server's 8
     [switch]$Fake,              # tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
     [switch]$Minimized,         # the server window starts minimized
     [switch]$PrintOnly          # tests only: print nibbler.exe's arguments, start nothing
@@ -213,42 +200,39 @@ if ($Installed) {
         if ($null -ne $s.imageMaxPixels) { $more += ' --image-max-pixels ' + [long]$s.imageMaxPixels }
         if ($null -ne $s.imageCacheMib) { $more += ' --image-cache-mib ' + [long]$s.imageCacheMib }
         if ($s.imageFetch -eq $false) { $more += ' --no-image-fetch' }
+        if ($s.imageFetchPrivate -eq $true) { $more += ' --image-fetch-private' }
+        if ($s.unknownCallsAsText -eq $true) { $more += ' --unknown-calls-as-text' }
         if ($null -ne $s.thinkingLoop) { $more += ' --thinking-loop ' + [int]$s.thinkingLoop }
         if ($null -ne $s.answerRoom) { $more += ' --answer-room ' + [int]$s.answerRoom }
-        if ($s.lateSystemAsUser -eq $true) { $more += ' --late-system-as-user' }
         foreach ($h in @($s.allowedHosts)) { if ($h) { $more += ' --allowed-host ' + (Q ([string]$h)) } }
         foreach ($o in @($s.trustedOrigins)) { if ($o) { $more += ' --trusted-origin ' + (Q ([string]$o)) } }
-        if ($s.buildInfo) { $more += ' --build-info ' + (Q ([string]$s.buildInfo)) }
         if (-not $PSBoundParameters.ContainsKey('PromptChunk') -and $null -ne $s.promptChunk) { $PromptChunk = [int]$s.promptChunk }
         # on by default since 2026-12-20: true says so, false turns it off, absent leaves the server's default
         $bound = $PSBoundParameters   # the script's: a script block has its own
         $given = { param($a, $b) $bound.ContainsKey($a) -or $bound.ContainsKey($b) }
         if (-not (& $given 'Kv8' 'NoKv8')) { if ($s.kv8 -eq $true) { $Kv8 = $true } elseif ($s.kv8 -eq $false) { $NoKv8 = $true } }
-        if (-not (& $given 'PromptR16' 'NoPromptR16')) { if ($s.promptR16 -eq $true) { $PromptR16 = $true } elseif ($s.promptR16 -eq $false) { $NoPromptR16 = $true } }
-        if (-not (& $given 'PromptHc2' 'NoPromptHc2')) { if ($s.promptHc2 -eq $true) { $PromptHc2 = $true } elseif ($s.promptHc2 -eq $false) { $NoPromptHc2 = $true } }
-        if (-not (& $given 'PromptGdnc' 'NoPromptGdnc')) { if ($s.promptGdnc -eq $true) { $PromptGdnc = $true } elseif ($s.promptGdnc -eq $false) { $NoPromptGdnc = $true } }
-        if (-not $PSBoundParameters.ContainsKey('NoPromptK4x2') -and $s.promptK4x2 -eq $false) { $NoPromptK4x2 = $true }
-        if (-not (& $given 'PromptA16' 'NoPromptA16')) { if ($s.promptA16 -eq $true) { $PromptA16 = $true } elseif ($s.promptA16 -eq $false) { $NoPromptA16 = $true } }
         if (-not $PSBoundParameters.ContainsKey('CopyWide') -and "$($s.copyWide)".Trim() -ne '') { $CopyWide = [int]$s.copyWide }
         if (-not $PSBoundParameters.ContainsKey('SnapStride') -and "$($s.snapStride)".Trim() -ne '') { $SnapStride = [int]$s.snapStride }
         if (-not $PSBoundParameters.ContainsKey('PromptSliceMs') -and "$($s.promptSliceMs)".Trim() -ne '') { $PromptSliceMs = [double]$s.promptSliceMs }
+        if (-not $PSBoundParameters.ContainsKey('AgentSliceMs') -and "$($s.agentSliceMs)".Trim() -ne '') { $AgentSliceMs = [double]$s.agentSliceMs }
         if (-not (& $given 'QsaKey16' 'NoQsaKey16')) { if ($s.qsaKey16 -eq $true) { $QsaKey16 = $true } elseif ($s.qsaKey16 -eq $false) { $NoQsaKey16 = $true } }
         if (-not $PSBoundParameters.ContainsKey('TablesGpu') -and $s.tablesGpu -eq $true) { $TablesGpu = $true }
         if (-not $PSBoundParameters.ContainsKey('NgramSsd') -and $s.ngramSsd -eq $true) { $NgramSsd = $true }
+        if (-not $PSBoundParameters.ContainsKey('KvOnDemand') -and $s.kvOnDemand -eq $true) { $KvOnDemand = $true }
+        if (-not (& $given 'PromptK4x1' 'NoPromptK4x1')) { if ($s.promptK4x1 -eq $true) { $PromptK4x1 = $true } elseif ($s.promptK4x1 -eq $false) { $NoPromptK4x1 = $true } }
+        if (-not $PSBoundParameters.ContainsKey('Head3') -and $s.head3 -eq $true) { $Head3 = $true }
         if (-not (& $given 'Gdn16' 'NoGdn16')) { if ($s.gdn16 -eq $true) { $Gdn16 = $true } elseif ($s.gdn16 -eq $false) { $NoGdn16 = $true } }
         if (-not $PSBoundParameters.ContainsKey('NgramCacheMib') -and "$($s.ngramCacheMib)".Trim() -ne '') { $NgramCacheMib = [int]$s.ngramCacheMib }
         if (-not $PSBoundParameters.ContainsKey('Snapshots') -and "$($s.snapshots)".Trim() -ne '') { $Snapshots = [int]$s.snapshots }
         if (-not $PSBoundParameters.ContainsKey('PromptK8Min') -and "$($s.promptK8Min)".Trim() -ne '') { $PromptK8Min = [int]$s.promptK8Min }
         if (-not $PSBoundParameters.ContainsKey('HostCacheGib') -and "$($s.hostCacheGib)".Trim() -ne '') { $HostCacheGib = [double]$s.hostCacheGib }
-        if (-not (& $given 'K8Tma' 'NoK8Tma')) { if ($s.k8Tma -eq $true) { $K8Tma = $true } elseif ($s.k8Tma -eq $false) { $NoK8Tma = $true } }
-        if (-not (& $given 'Qfuse' 'NoQfuse')) { if ($s.qfuse -eq $true) { $Qfuse = $true } elseif ($s.qfuse -eq $false) { $NoQfuse = $true } }
-        if (-not $PSBoundParameters.ContainsKey('Hc2Level') -and "$($s.hc2Level)".Trim() -ne '') { $Hc2Level = [int]$s.hc2Level }
-        if (-not $PSBoundParameters.ContainsKey('Sel8') -and $s.sel8 -in 'v3', 'v1') { $Sel8 = [string]$s.sel8 }
-        if (-not (& $given 'PickParts' 'NoPickParts')) { if ($s.pickParts -eq $true) { $PickParts = $true } elseif ($s.pickParts -eq $false) { $NoPickParts = $true } }
         if (-not (& $given 'Ultra' 'NoUltra') -and $s.ultra -eq $true) { $Ultra = $true }
-        if (-not (& $given 'BlockVerify' 'NoBlockVerify')) { if ($s.blockVerify -eq $true) { $BlockVerify = $true } elseif ($s.blockVerify -eq $false) { $NoBlockVerify = $true } }
+        if (-not $PSBoundParameters.ContainsKey('NgramBits') -and "$($s.ngramBits)".Trim() -ne '') { $NgramBits = [int]$s.ngramBits }
+        if (-not $PSBoundParameters.ContainsKey('UltraAccept') -and "$($s.ultraAccept)".Trim() -ne '') { $UltraAccept = "$($s.ultraAccept)".Trim() }
+        if (-not $PSBoundParameters.ContainsKey('UltraAcceptSampled') -and "$($s.ultraAcceptSampled)".Trim() -ne '') { $UltraAcceptSampled = "$($s.ultraAcceptSampled)".Trim() }
         if (-not $PSBoundParameters.ContainsKey('CopyCorpusMib') -and "$($s.copyCorpusMib)".Trim() -ne '') { $CopyCorpusMib = [int]$s.copyCorpusMib }
-        if (-not (& $given 'Sc5' 'NoSc5')) { if ($s.sc5 -eq $true) { $Sc5 = $true } elseif ($s.sc5 -eq $false) { $NoSc5 = $true } }
+        if (-not $PSBoundParameters.ContainsKey('KvDiskDir') -and "$($s.kvDiskDir)".Trim() -ne '') { $KvDiskDir = "$($s.kvDiskDir)".Trim() }
+        if (-not $PSBoundParameters.ContainsKey('KvDiskGib') -and "$($s.kvDiskGib)".Trim() -ne '') { $KvDiskGib = [double]$s.kvDiskGib }
     }
     if ($Build) { Write-Host "-Build is for the repository; this is an installation ($PSScriptRoot)." -ForegroundColor Red; exit 1 }
     $exe = Join-Path $PSScriptRoot 'bin\nibbler.exe'
@@ -308,32 +292,34 @@ if ($ApiKey) { $serverArgs += " --api-key $(Q $ApiKey)" }
 if ($KvGib -gt 0) { $serverArgs += ' --kv-gib ' + $KvGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
 if ($PromptChunk -gt 0) { $serverArgs += ' --prompt-chunk ' + $PromptChunk }
 if ($NoKv8) { $serverArgs += ' --no-kv8' } elseif ($Kv8) { $serverArgs += ' --kv8' }
-if ($NoPromptR16) { $serverArgs += ' --no-prompt-r16' } elseif ($PromptR16) { $serverArgs += ' --prompt-r16' }
-if ($NoPromptHc2) { $serverArgs += ' --no-prompt-hc2' } elseif ($PromptHc2) { $serverArgs += ' --prompt-hc2' }
-if ($NoPromptGdnc) { $serverArgs += ' --no-prompt-gdnc' } elseif ($PromptGdnc) { $serverArgs += ' --prompt-gdnc' }
-if ($NoPromptK4x2) { $serverArgs += ' --no-prompt-k4x2' }
-if ($NoPromptA16) { $serverArgs += ' --no-prompt-a16' } elseif ($PromptA16) { $serverArgs += ' --prompt-a16' }
 if ($CopyWide -ge 0) { $serverArgs += ' --copy-wide ' + $CopyWide }
 if ($SnapStride -ge 0) { $serverArgs += ' --snap-stride ' + $SnapStride }
 if ($PromptSliceMs -gt 0) { $serverArgs += ' --prompt-slice-ms ' + $PromptSliceMs.ToString([Globalization.CultureInfo]::InvariantCulture) }
+if ($AgentSliceMs -ge 0) { $serverArgs += ' --agent-slice-ms ' + $AgentSliceMs.ToString([Globalization.CultureInfo]::InvariantCulture) }
 if ($NoQsaKey16) { $serverArgs += ' --no-qsa-key16' } elseif ($QsaKey16) { $serverArgs += ' --qsa-key16' }
 if ($TablesGpu) { $serverArgs += ' --tables-gpu' }
 if ($NgramSsd) { $serverArgs += ' --ngram-ssd'; if ($NgramCacheMib -gt 0) { $serverArgs += ' --ngram-cache-mib ' + $NgramCacheMib } }
+if ($NgramBits -gt 0) { $serverArgs += ' --ngram-bits ' + $NgramBits }
 if ($NoGdn16) { $serverArgs += ' --no-gdn16' } elseif ($Gdn16) { $serverArgs += ' --gdn16' }
+if ($NoPromptK4x1) { $serverArgs += ' --no-prompt-k4x1' } elseif ($PromptK4x1) { $serverArgs += ' --prompt-k4x1' }
+if ($KvOnDemand) { $serverArgs += ' --kv-on-demand' }
+if ($Head3) { $serverArgs += ' --head3' }
 if ($Snapshots -ge 0) { $serverArgs += ' --snapshots ' + $Snapshots }
 if ($PromptK8Min -ge 0) { $serverArgs += ' --prompt-k8-min ' + $PromptK8Min }
 if ($HostCacheGib -gt 0) { $serverArgs += ' --host-cache-gib ' + $HostCacheGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
-if ($NoK8Tma) { $serverArgs += ' --no-k8-tma' } elseif ($K8Tma) { $serverArgs += ' --k8-tma' }
-if ($NoQfuse) { $serverArgs += ' --no-qfuse' } elseif ($Qfuse) { $serverArgs += ' --qfuse' }
-if ($Hc2Level -in 2, 3) { $serverArgs += ' --hc2-level ' + $Hc2Level }
-elseif ($Hc2Level) { Write-Host "Note: hc2Level $Hc2Level is not 2 or 3; the server's default is used." -ForegroundColor Yellow }
-if ($Sel8) { $serverArgs += ' --sel8 ' + $Sel8 }
-if ($NoPickParts) { $serverArgs += ' --no-pick-parts' } elseif ($PickParts) { $serverArgs += ' --pick-parts' }
-if ($Ultra -and -not $NoUltra) { $serverArgs += ' --ultra' }
-if ($NoBlockVerify) { $serverArgs += ' --no-block-verify' } elseif ($BlockVerify) { $serverArgs += ' --block-verify' }
+if ($Ultra -and -not $NoUltra) {
+    $serverArgs += ' --ultra'
+    # only with Ultra mode: the server ignores them without it, and says so
+    if ($UltraAccept) { $serverArgs += ' --ultra-accept ' + $UltraAccept }
+    if ($UltraAcceptSampled) { $serverArgs += ' --ultra-accept-sampled ' + $UltraAcceptSampled }
+}
 # off is the server's default: 0 passes nothing, as the Nibbler app does
 if ($CopyCorpusMib -gt 0) { $serverArgs += ' --copy-corpus ' + $CopyCorpusMib }
-if ($NoSc5) { $serverArgs += ' --no-sc5' } elseif ($Sc5) { $serverArgs += ' --sc5' }
+# off unless a folder is given (it stores what users wrote)
+if ($KvDiskDir -and -not $Fake) {
+    $serverArgs += ' --kv-disk-dir ' + (Q $KvDiskDir)
+    if ($KvDiskGib -gt 0) { $serverArgs += ' --kv-disk-gib ' + $KvDiskGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
+}
 # the fake engine takes only the tokenizer's folder (the checkpoint's: the model folder when there is one); the real
 # one the models root (qwen4-nvfp4, dflash2, w4)
 if ($Fake) {
