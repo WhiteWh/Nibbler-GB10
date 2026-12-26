@@ -2370,7 +2370,16 @@ Result<void> Core::Impl::map_ngram(int l, float* scale) {
     int pageable = 0;
     FP4_CUDA(cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, 0));
     if (!pageable) return fail("the mapped n-gram table needs a GPU that reads pageable memory");
-    const model::TensorIndex& idx = w->plan().main;
+    // NIBBLER_NGRAM_DIR: another checkpoint of the same family that holds the table (a fine-tune of Flash-Next that left
+    // it as it was: one copy on the disk serves both). Its shards' sizes and its scale are checked like the model's own.
+    model::TensorIndex other;
+    if (const char* e = std::getenv("NIBBLER_NGRAM_DIR"); e && *e) {
+        auto o = model::TensorIndex::open(e);
+        if (!o) return fail("NIBBLER_NGRAM_DIR: {}", o.error().message);
+        other = std::move(*o);
+        std::fprintf(stderr, "the n-gram table is read from %s\n", e);
+    }
+    const model::TensorIndex& idx = other.tensors().empty() ? w->plan().main : other;
     uint32_t file = UINT32_MAX;
     uint64_t lo = UINT64_MAX, hi = 0;
     [[maybe_unused]] uint64_t off[ple::kShards];   // ple::kSharded builds only (Gather::shard_off)
@@ -4388,6 +4397,21 @@ Result<void> Core::Impl::job_ring() {
     const int nk = job.end - job.ring_base;
     if (nk <= 0) return {};
     if (nk > kRingTapRows) return fail("the ring commit of {} positions (at most {})", nk, kRingTapRows);
+    // NIBBLER_DUMP_TAPS=<file> (training the drafter; off by default): per read {rows, first position, -1, -1} int32, the
+    // rows' ids int32, their taps f16 [rows][5 * hidden]. The chunks that wrote taps_ring are done here.
+    static FILE* const taps_file = [] {
+        const char* e = std::getenv("NIBBLER_DUMP_TAPS");
+        return e && *e ? std::fopen(e, "ab") : nullptr;
+    }();
+    if (taps_file) {
+        std::vector<uint16_t> t(static_cast<size_t>(nk) * kTapLd);
+        FP4_CUDA(cudaMemcpy(t.data(), taps_ring, t.size() * 2, cudaMemcpyDeviceToHost));
+        const int32_t head[4] = {nk, job.ring_base, -1, -1};
+        std::fwrite(head, 4, 4, taps_file);
+        std::fwrite(job.tokens.data() + (job.tokens.size() - static_cast<size_t>(nk)), 4, static_cast<size_t>(nk), taps_file);
+        std::fwrite(t.data(), 2, t.size(), taps_file);
+        std::fflush(taps_file);
+    }
     int j = 0;
     while (ring_calls(j) * kern::kDraftMaxCommit < nk) ++j;
     RingControl& rc = *rctl;

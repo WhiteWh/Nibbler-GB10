@@ -28,6 +28,7 @@
 #include "src/engine/batch.h"
 #include "src/engine/cache.h"
 #include "src/engine/core.h"
+#include "src/engine/gate_pass.h"
 #include "src/model/geometry.h"
 #include "src/engine/generate.h"
 #include "src/gpu/gpu.h"
@@ -353,6 +354,8 @@ private:
     void run(std::promise<std::string>& ready) {
         engine::Core::pin_launch_thread();
         engine::CoreOptions o = core_options(settings_);
+        const char* const gate_ref = std::getenv("NIBBLER_GATE_REF");   // the gate's score pass before serving (gate_pass.h)
+        if (gate_ref && *gate_ref) o.score = true;
         std::string err, first_err;
         for (int attempt = 0;; ++attempt) {
             engine::OpenInfo info;
@@ -385,6 +388,8 @@ private:
                          info.snapshots_auto ? snap_next : info.snapshots, info.snapshots);
             std::fflush(stderr);
         }
+        if (const char* out = std::getenv("NIBBLER_GATE_OUT"); o.score && gate_ref && out && *out)
+            if (!engine::gate_pass(*core_, gate_ref, out, core_->max_context(), &err)) std::fprintf(stderr, "gate pass: %s\n", err.c_str());
         n_ctx_ = std::min(core_->max_context(), core_->kv_tokens());
         dense_w4_ = (core_->stage2() & engine::kStageDenseW4) != 0;
         cache_ = std::make_unique<engine::ConvCache>(*core_);

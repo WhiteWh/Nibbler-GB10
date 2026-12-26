@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "src/engine/core.h"
+#include "src/engine/gate_pass.h"
 #include "src/text/tokenizer.h"
 
 using namespace fp4;
@@ -33,6 +34,7 @@ int main(int argc, char** argv) {
     std::string stage = "gdn,hc,head,attn_q,attn_k,attn_o,shared,moe_y,dense_a8,moe_a8";
     long long d0 = 0, d1 = 1ll << 40, max_tokens = 1ll << 40;
     int seq = 8192;
+    std::string gate_ref;
     for (int i = 3; i + 1 < argc; i += 2) {
         const std::string a = argv[i], v = argv[i + 1];
         if (a == "--stage") stage = v;
@@ -41,6 +43,7 @@ int main(int argc, char** argv) {
             const size_t p = v.find('-');
             d1 = p == std::string::npos ? d0 : std::atoll(v.c_str() + p + 1);
         } else if (a == "--seq") seq = std::atoi(v.c_str());
+        else if (a == "--gate") gate_ref = v;   // <dir> of gate files: score their documents after the dump, to <out dir>/gate
         else if (a == "--tokens") max_tokens = std::atoll(v.c_str());
         else {
             std::printf("unknown option %s\n", a.c_str());
@@ -80,6 +83,7 @@ int main(int argc, char** argv) {
     o.max_context = (seq + 256 + 255) / 256 * 256;
     o.kv_gib = 4.0;   // the expert relayout's scratch (Flash-Next's 512 experts need more than 1 GiB)
     o.drafter = false;
+    o.score = !gate_ref.empty();
     o.verbose = false;
     o.stage2 = static_cast<int>(engine::stage2_from_env());
     engine::Core::pin_launch_thread();
@@ -116,7 +120,13 @@ int main(int argc, char** argv) {
         std::printf("ERROR: %s\n", err.c_str());
         return 1;
     }
-    std::printf("Hessians written to %s in %.1f s\nRESULT PASS\n", out_dir.c_str(),
-                std::chrono::duration<double>(Clock::now() - t2).count());
+    std::printf("Hessians written to %s in %.1f s\n", out_dir.c_str(), std::chrono::duration<double>(Clock::now() - t2).count());
+    if (!gate_ref.empty()) {   // the same start gives the gate's reference: the serving set without dense_w4
+        if (!engine::gate_pass(*core, gate_ref, std::filesystem::path(out_dir) / "gate", o.max_context, &err)) {
+            std::printf("ERROR: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    std::printf("RESULT PASS\n");
     return 0;
 }
