@@ -26,7 +26,7 @@ use, and everything runs on your own machine.
 |---|---|---|---|
 | **Qwen4-35B-A3B** | [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) | [`qwen4-35b`](../../tree/qwen4-35b) | Nibbler 0.4.15, unchanged |
 | **Qwen3.8-Flash-Next** | [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) | [`qwen3.8-flash-next`](../../tree/qwen3.8-flash-next) | ours, on Nibbler 0.4.12 |
-| **Mistral 5 Nano 95B-A7B** | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | [`mistral-5-nano`](../../tree/mistral-5-nano) | Nibbler for Mistral 0.4.15, unchanged |
+| **Mistral 5 Nano 95B-A7B** | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | [`mistral-5-nano`](../../tree/mistral-5-nano) | Nibbler for Mistral 0.4.16, unchanged |
 | **Mistral 5 Flash 422B-A24B** | [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) | [`mistral-5-flash`](../../tree/mistral-5-flash) | ours, on Nibbler for Mistral 0.4.15 |
 
 **Which one?**
@@ -151,10 +151,10 @@ Three documents of 504K tokens were searched at once: 3 of 3 found, and the seco
 | Reading 47,516 tokens | 1,665 tokens/s |
 
 - `--vq-r13`: the experts without their residuals, which the memory requires.
-- The writing speeds use a draft head that we trained further. A draft head proposes tokens and the model checks each
+- The writing speeds use [a draft head that we trained further](https://huggingface.co/Whitles/Mistral-5-Flash-422B-Nibbler-draft-head). A draft head proposes tokens and the model checks each
   one, so the texts stay the same: 31 of 31 here. On these answers, which the training had not seen, it accepts 2.4 %
-  more tokens a round than the release's head (95 %: 1.3 to 3.4) and writes 1.8 % faster (0.8 to 2.8). We plan to publish
-  it; without it the engine uses the release's head.
+  more tokens a round than the release's head (95 %: 1.3 to 3.4) and writes 1.8 % faster (0.8 to 2.8). Without
+  it the engine uses the release's head.
 
 </details>
 
@@ -232,6 +232,9 @@ build/flash/bin/nibbler --models <trunk> --vq <NemoChonk-Flash-422B-A24B-Preview
 python3 tools/fetch-flash-trunk.py --out <trunk>    # from this branch, main
 ```
 
+Optional, about 2 % faster writing: put `NIBBLER_NANO_MTP_WEIGHTS=<mtp-head.bin>` before the command, with our
+[draft head](https://huggingface.co/Whitles/Mistral-5-Flash-422B-Nibbler-draft-head).
+
 Options and limits: [docs/flash/README.md](../../blob/mistral-5-flash/docs/flash/README.md)
 
 ### Ask it something
@@ -257,6 +260,7 @@ The server also answers the OpenAI Responses and Anthropic Messages APIs, and sh
 | | 4-bit trunk, optional | [HelgeKeck/Mistral-5-Nano-95B-A7B-Nibbler](https://huggingface.co/HelgeKeck/Mistral-5-Nano-95B-A7B-Nibbler) | 1.9 GB | the same |
 | Mistral 5 Flash | trunk | [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview), with [`tools/fetch-flash-trunk.py`](tools/fetch-flash-trunk.py) | 37 GB | Mistral 5 Ecosystem Open-Weight License |
 | | experts | [Baekpica/NemoChonk-Flash-422B-A24B-Preview-VQ-GGUF](https://huggingface.co/Baekpica/NemoChonk-Flash-422B-A24B-Preview-VQ-GGUF), the `*-experts.gguf` files | 102 GB | the same |
+| | draft head, optional | [Whitles/Mistral-5-Flash-422B-Nibbler-draft-head](https://huggingface.co/Whitles/Mistral-5-Flash-422B-Nibbler-draft-head) | 0.5 GB | the same |
 
 ## How it was measured
 
@@ -267,7 +271,7 @@ The server also answers the OpenAI Responses and Anthropic Messages APIs, and sh
 | Mistral 5 Nano | MSI EdgeXpert, 0.4.13 and 0.4.14 in Docker, a machine in daily use | another user's [test report](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/issues/8) |
 | Mistral 5 Flash | GB10, this branch: writing on 0.4.15; reading and three at once on 0.4.14 (`b44b3b1`) | our measurement; the older ones in [our pull request](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/pull/19) |
 
-- We have not run version 0.4.15 of the two unchanged branches on our machine. The numbers are from older versions.
+- We have not run the newest versions of the two unchanged branches (0.4.15 and 0.4.16) on our machine. The numbers are from older versions.
 - The accuracy of Qwen4-35B and Mistral 5 Nano was measured by the original's author on an RTX Spark laptop.
 - The charts are drawn by [`docs/readme/charts.py`](docs/readme/charts.py).
 
