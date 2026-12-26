@@ -4674,6 +4674,21 @@ Result<void> Core::Impl::job_ring() {
     const int nk = job.end - job.ring_base;
     if (nk <= 0) return {};
     if (nk > kRingTapRows) return fail("the ring commit of {} positions (at most {})", nk, kRingTapRows);
+    // NIBBLER_DUMP_TAPS=<file> (training the drafter; off by default): per read {rows, first position, -1, -1} int32, the
+    // rows' ids int32, their taps f16 [rows][5 * 2048]. The chunks that wrote taps_ring are done here.
+    static FILE* const taps_file = [] {
+        const char* e = std::getenv("NIBBLER_DUMP_TAPS");
+        return e && *e ? std::fopen(e, "ab") : nullptr;
+    }();
+    if (taps_file) {
+        std::vector<uint16_t> t(static_cast<size_t>(nk) * kTapLd);
+        FP4_CUDA(cudaMemcpy(t.data(), taps_ring, t.size() * 2, cudaMemcpyDeviceToHost));
+        const int32_t head[4] = {nk, job.ring_base, -1, -1};
+        std::fwrite(head, 4, 4, taps_file);
+        std::fwrite(job.tokens.data() + (job.tokens.size() - static_cast<size_t>(nk)), 4, static_cast<size_t>(nk), taps_file);
+        std::fwrite(t.data(), 2, t.size(), taps_file);
+        std::fflush(taps_file);
+    }
     int j = 0;
     while (ring_calls(j) * kern::kDraftMaxCommit < nk) ++j;
     RingControl& rc = *rctl;
