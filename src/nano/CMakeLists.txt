@@ -25,6 +25,7 @@ add_library(fp4_nano STATIC
     moe_sparse.cu
     moe_mk.cu
     vq_moe.cu
+    expert_cache.cu
     a8.cu
     head_screen.cu
     head_reduced.cu
@@ -45,6 +46,7 @@ add_library(fp4_nano STATIC
     moe_sparse.cuh
     moe_mk.h
     vq_moe.h
+    expert_cache.h
     a8.h
     head_screen.h
     mx8ref.h
