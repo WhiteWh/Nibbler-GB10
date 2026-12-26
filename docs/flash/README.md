@@ -32,6 +32,11 @@ which the two models differ. The kernels are compiled for one model, and `config
 | `--prompt-moe8` | prompt chunks' expert rows in E4M3 (faster reading; changes the numbers slightly) |
 | `--keep-free-gib G` | memory the context fit leaves free |
 
+**A better draft head (optional).** The environment variable `NIBBLER_NANO_MTP_WEIGHTS=<file>` replaces the release's draft
+head at the start. Ours is on Hugging Face:
+[Whitles/Mistral-5-Flash-422B-Nibbler-draft-head](https://huggingface.co/Whitles/Mistral-5-Flash-422B-Nibbler-draft-head)
+(`mtp-head.bin`, 0.5 GB). With `--mtp 5` it writes about 2 % faster, and the texts stay the same.
+
 ## Limits
 
 - Nearly all of a DGX Spark's memory is in use, so Flash runs with `--vq-r13`, `--trunk8 --head8` and `--trunk4`.
