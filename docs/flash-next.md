@@ -46,6 +46,19 @@ build/fn/bin/nibbler --model-dir <Qwen3.8-Flash-Next-NVFP4> --drafter-dir <Qwen3
 - The drafter's taps are the mean of the four hyper-connection streams after layers 5, 15, 25, 35 and 45, as its
   model card says.
 
+## Fine-tunes of the same model
+
+A fine-tune with the same sizes and tensor names runs in the same binary: give its folder as `--model-dir`. Run with
+one so far, [inclusionAI/Agent-Venus-125BA6B](https://huggingface.co/inclusionAI/Agent-Venus-125BA6B) in NVFP4.
+
+- The n-gram table may lie in one file or be spread over several; the engine maps every file that holds a part of it.
+- `NIBBLER_NGRAM_DIR=<another checkpoint>` reads the table from another folder, for a fine-tune on a slow disk whose
+  table is that of the original (Agent-Venus's differs from it by rounding only).
+- `dense_w4` needs a side file fitted on the fine-tune's own weights (below); `NIBBLER_W4_SHA256=<its sha256>` tells
+  the engine to accept it. Without `--w4-file` the dense matrices stay in their higher-precision forms, and writing is
+  slower.
+- The original's DFlash 2 drafter works, but guesses fewer tokens a round than for the model it was made for.
+
 ## What differs from Qwen4
 
 - **Chat format.** Flash-Next has its own `chat_template.jinja`: reasoning effort sentences for low and xhigh (medium
@@ -80,8 +93,8 @@ python -I tools/w4cal/w4cal.py --hess <hA> <hB> --types gdn_in,gdn_out,attn_q,at
 
 The file of 2026-12-21 (132 matrices: GDN in/out and the attention projections, fitted on 520K tokens) has sha256
 `e48204b1ec4fc5cadb1a3c21ab7b01b3b699c045141fbded7cf32442aa4d13ac`, the one the engine checks for on this model
-(`kW4Known`). The Hessians take about 17 GB on disk. Without the file, `dense_w4` rounds the same matrices to
-nearest (RTN).
+(`kW4Known`). The Hessians take about 17 GB on disk. Without the file `dense_w4` is off: the
+server works, but writes slower.
 
 ## Accuracy
 
