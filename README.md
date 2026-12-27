@@ -27,7 +27,7 @@ use, and everything runs on your own machine.
 | **Qwen4-35B-A3B** | [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) | [`qwen4-35b`](../../tree/qwen4-35b) | Nibbler 0.4.16, unchanged |
 | **Qwen3.8-Flash-Next** | [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) | [`qwen3.8-flash-next`](../../tree/qwen3.8-flash-next) | ours, on Nibbler 0.4.16 |
 | **Mistral 5 Nano 95B-A7B** | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | [`mistral-5-nano`](../../tree/mistral-5-nano) | Nibbler for Mistral 0.4.17, unchanged |
-| **Mistral 5 Flash 422B-A24B** | [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) | [`mistral-5-flash`](../../tree/mistral-5-flash) | ours, on Nibbler for Mistral 0.4.16 |
+| **Mistral 5 Flash 422B-A24B** | [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) | [`mistral-5-flash`](../../tree/mistral-5-flash) | ours, on Nibbler for Mistral 0.4.17 |
 
 **Which one?**
 
