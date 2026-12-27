@@ -81,6 +81,10 @@ one so far, [inclusionAI/Agent-Venus-125BA6B](https://huggingface.co/inclusionAI
   768 here), as `--no-sc5` does on Qwen4. The serving set on Flash-Next is gdn, attn_q, attn_k, attn_o, hc (int8 and
   E4M3 kernels of its own, `src/kern/hc generic.cu`), head, moe_y, kv8 and dense_w4.
 
+- **Joint prompt reads** (several short prompts in one window, `NIBBLER_JOINT_READ`) are off: their rows do not have the
+  bits of a prompt read alone on this model (3 of 30 short texts changed). Without them requests that arrive together
+  give the same text as one at a time (30 of 30).
+
 ## Making the dense_w4 side file
 
 ```bash

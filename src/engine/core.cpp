@@ -1040,7 +1040,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
     joint_slots = 0;
     if (chunk_cap > 0 && opt.slots > 1 && !opt.score) {
         const char* e = std::getenv("NIBBLER_JOINT_READ");
-        if (!(e && e[0] == '0')) joint_slots = std::min(kJointSlots, opt.slots);
+        if (e && *e ? e[0] != '0' : geom::kJointReads) joint_slots = std::min(kJointSlots, opt.slots);
     }
     ws = std::min(opt.slots, kWS);   // a window holds distinct slots < opt.slots: kernels never look further
     leaf_cap = std::min(2 * ws, kLeafCap);

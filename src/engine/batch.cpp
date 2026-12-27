@@ -150,7 +150,7 @@ Batch::Batch(Core& core, ConvCache* cache, const BatchConfig& cfg) : core_(core)
     const char* e = std::getenv("NIBBLER_READ_ORDER");
     read_fifo_ = e && std::string_view(e) == "fifo";
     const char* j = std::getenv("NIBBLER_JOINT_READ");
-    joint_ = !(j && j[0] == '0');
+    joint_ = j && *j ? j[0] != '0' : geom::kJointReads;
     const char* rp = std::getenv("NIBBLER_REPEAT");
     repeat_ = cfg_.repeat >= 0 ? cfg_.repeat != 0 : !(rp && rp[0] == '0');
 }

@@ -72,9 +72,14 @@ struct DraftFlashNext {   // incoai/Qwen3.8-Flash-Next-DFlash2
 #if defined(NIBBLER_MODEL_FLASH_NEXT)
 using G = FlashNext;
 using DG = DraftFlashNext;
+// Several short reads in one prompt window (engine README "Joint prompt windows"): with Flash-Next such a window's rows
+// do not have the bits of the prompt chunk a read alone runs, so the text after them can differ: off unless
+// NIBBLER_JOINT_READ=1.
+inline constexpr bool kJointReads = false;
 #else
 using G = Qwen4;
 using DG = DraftQwen4;
+inline constexpr bool kJointReads = true;
 #endif
 static_assert(DG::hidden == G::hidden, "the drafter reads the target's embedding and head");
 
