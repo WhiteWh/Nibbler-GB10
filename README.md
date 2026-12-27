@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/readme/banner.svg" width="100%" alt="Nibbler-GB10: four large language models, each on one NVIDIA DGX Spark. Qwen4-35B-A3B 198-228 tok/s, Qwen3.8-Flash-Next 57-130 tok/s, Mistral 5 Nano 95B 84-95 tok/s, Mistral 5 Flash 422B 45 tok/s"></p>
+<p align="center"><img src="docs/readme/banner.svg" width="100%" alt="Nibbler-GB10: large language models, each on one NVIDIA DGX Spark. Qwen4-35B-A3B 198-228 tok/s, Qwen3.8-Flash-Next 57-130 tok/s, Mistral 5 Nano 95B 84-95 tok/s, Mistral 5 Flash 422B 45 tok/s"></p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-257de0"></a>
@@ -13,19 +13,20 @@
   <a href="#files-to-download">Files</a> · <a href="#how-it-was-measured">Sources</a> · <a href="#the-originals">The originals</a>
 </p>
 
-A fork of Helge Keck's [Nibbler](https://github.com/HelgeMagnusKeck/Nibbler) that brings four models to one machine: the
-two that Nibbler was written for, and two larger ones that it does not take. Nibbler is an inference engine in C++ and
+A fork of Helge Keck's [Nibbler](https://github.com/HelgeMagnusKeck/Nibbler) that brings five models to one machine: the
+two that Nibbler was written for, and three larger ones that it does not take. Nibbler is an inference engine in C++ and
 CUDA, written kernel by kernel for NVIDIA's Blackwell chip with unified memory. It serves the APIs that coding agents
 use, and everything runs on your own machine.
 
 ## Models
 
-**One branch per model.** Each branch is a complete source tree.
+**One branch per model.** Each branch is a complete source tree. Agent-Venus shares the branch of the model it was made from.
 
 | Model | Weights on Hugging Face | Branch | Engine version |
 |---|---|---|---|
 | **Qwen4-35B-A3B** | [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) | [`qwen4-35b`](../../tree/qwen4-35b) | Nibbler 0.4.16, with a switch that records training data for the draft head (off by default) |
 | **Qwen3.8-Flash-Next** | [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) | [`qwen3.8-flash-next`](../../tree/qwen3.8-flash-next) | ours, on Nibbler 0.4.16 |
+| **Agent-Venus-125BA6B**, a fine-tune of Qwen3.8-Flash-Next | [wzy2786/Agent-Venus-125BA6B-NVFP4](https://huggingface.co/wzy2786/Agent-Venus-125BA6B-NVFP4) | [`qwen3.8-flash-next`](../../tree/qwen3.8-flash-next), the same build | the same |
 | **Mistral 5 Nano 95B-A7B** | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | [`mistral-5-nano`](../../tree/mistral-5-nano) | Nibbler for Mistral 0.4.17, with our workaround for a driver error |
 | **Mistral 5 Flash 422B-A24B** | [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) | [`mistral-5-flash`](../../tree/mistral-5-flash) | ours, on Nibbler for Mistral 0.4.17 |
 
@@ -33,10 +34,11 @@ use, and everything runs on your own machine.
 
 - **Qwen4-35B** is the fastest, and serves up to 8 requests at once by default with up to 1M tokens of context.
 - **Qwen3.8-Flash-Next** is a larger model with three slots of 512K tokens, pictures and video.
+- **Agent-Venus** is that model tuned further for agents by inclusionAI. It writes more slowly than the original, and [some of its long answers repeat themselves](#agent-venus).
 - **Mistral 5 Nano** reads pictures and leaves about 35 GiB of memory free with six slots of 512K tokens.
 - **Mistral 5 Flash** is the largest. It takes nearly all of the machine's memory.
 
-Only one of the two large models fits at a time.
+Only one of Qwen3.8-Flash-Next, Agent-Venus and Mistral 5 Flash fits at a time.
 
 ## Speed
 
@@ -122,6 +124,28 @@ Russian text +7.5 % (5.6 to 9.5), code +2.9 % (-0.4 to +6.6), English -0.7 % (-5
 
 </details>
 
+<a id="agent-venus"></a>
+<details>
+<summary><b>Agent-Venus-125BA6B in detail, against Qwen3.8-Flash-Next</b></summary>
+
+The same server and settings for both (3 slots x 512K, `dense_w4` side files), one request at a time, 500 tokens, greedy,
+thinking off, the same 16 prompts, on our build of Nibbler 0.4.12. Tokens per second:
+
+| Text | Agent-Venus | Qwen3.8-Flash-Next |
+|---|---:|---:|
+| Russian | 37.3 | 44.6 |
+| Code | 79.1 | 95.5 |
+| English | 43.8 | 56.5 |
+
+Both use the draft head made for Qwen3.8-Flash-Next. It guesses fewer tokens a round for Agent-Venus: 1.59 against 1.81
+on Russian, 4.80 against 4.94 on code, 2.24 against 2.56 on English.
+
+**Repeated text.** In one three-hour agent session, 18 of 243 answers of Agent-Venus got stuck repeating themselves,
+after about 230K tokens of context. In other tasks it was rarer, but it happened from 68K tokens on. It also happened
+without our side file. Qwen3.8-Flash-Next had none in the same task.
+
+</details>
+
 <details>
 <summary><b>Mistral 5 Nano 95B-A7B in detail</b></summary>
 
@@ -204,9 +228,17 @@ build/fn/bin/nibbler --model-dir <Qwen3.8-Flash-Next-NVFP4> --drafter-dir <Qwen3
 The side file for `--w4-file` is made with `tools/w4cal`. How, and what happens without it:
 [docs/flash-next.md](../../blob/qwen3.8-flash-next/docs/flash-next.md)
 
-The same build runs fine-tunes of the model, for example
-[inclusionAI/Agent-Venus-125BA6B](https://huggingface.co/inclusionAI/Agent-Venus-125BA6B) in NVFP4; what they need is in
-the same document.
+### Agent-Venus-125BA6B
+
+The build of Qwen3.8-Flash-Next above, with the folder of Agent-Venus and the same drafter:
+
+```bash
+build/fn/bin/nibbler --model-dir <Agent-Venus-125BA6B-NVFP4> --drafter-dir <Qwen3.8-Flash-Next-DFlash2> \
+    --slots 3 --ctx 524288 --kv-gib 21 --snapshots 8 --image-cache-mib 128 --port 8085
+```
+
+The side file of Qwen3.8-Flash-Next does not fit it. One made for Agent-Venus with `tools/w4cal` makes writing faster:
+[docs/flash-next.md, fine-tunes](../../blob/qwen3.8-flash-next/docs/flash-next.md#fine-tunes-of-the-same-model)
 
 ### Mistral 5 Nano 95B-A7B
 
@@ -263,6 +295,8 @@ The server also answers the OpenAI Responses and Anthropic Messages APIs, and sh
 | | 4-bit side file | [HelgeKeck/Qwen4-35B-A3B-NVFP4-Nibbler](https://huggingface.co/HelgeKeck/Qwen4-35B-A3B-NVFP4-Nibbler) | 0.8 GB | Apache 2.0 |
 | Qwen3.8-Flash-Next | model | [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) | 133 GB | NVIDIA Open Model License |
 | | drafter | [incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) | 1.2 GB | Apache 2.0 |
+| Agent-Venus | model, made from [inclusionAI/Agent-Venus-125BA6B](https://huggingface.co/inclusionAI/Agent-Venus-125BA6B) | [wzy2786/Agent-Venus-125BA6B-NVFP4](https://huggingface.co/wzy2786/Agent-Venus-125BA6B-NVFP4) | 133 GB | Qwen Community License 1.0 |
+| | drafter | that of Qwen3.8-Flash-Next | | |
 | Mistral 5 Nano | model | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 63 GB | Mistral 5 Ecosystem Open-Weight License |
 | | 4-bit trunk, optional | [HelgeKeck/Mistral-5-Nano-95B-A7B-Nibbler](https://huggingface.co/HelgeKeck/Mistral-5-Nano-95B-A7B-Nibbler) | 1.9 GB | the same |
 | Mistral 5 Flash | trunk | [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview), with [`tools/fetch-flash-trunk.py`](tools/fetch-flash-trunk.py) | 37 GB | Mistral 5 Ecosystem Open-Weight License |
@@ -275,6 +309,7 @@ The server also answers the OpenAI Responses and Anthropic Messages APIs, and sh
 |---|---|---|
 | Qwen4-35B | ASUS Ascent GX10, Nibbler 0.4.8, defaults, 1M context, 8 slots, one run of each test | our measurement, in [Nibbler's README](https://github.com/HelgeMagnusKeck/Nibbler#speed) |
 | Qwen3.8-Flash-Next | GB10, this branch on Nibbler 0.4.11/0.4.12; short tests greedy with thinking off, the second of two runs | [docs/flash-next.md](../../blob/qwen3.8-flash-next/docs/flash-next.md) |
+| Agent-Venus | GB10, our build on Nibbler 0.4.12, 16 prompts, greedy with thinking off, one run | our measurement |
 | Mistral 5 Nano | MSI EdgeXpert, 0.4.13 and 0.4.14 in Docker, a machine in daily use | another user's [test report](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/issues/8) |
 | Mistral 5 Flash | GB10, this branch: writing on 0.4.15; reading and three at once on 0.4.14 (`b44b3b1`) | our measurement; the older ones in [our pull request](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/pull/19) |
 
@@ -290,9 +325,9 @@ The server also answers the OpenAI Responses and Anthropic Messages APIs, and sh
 | `qwen4-35b`, `qwen3.8-flash-next` | [HelgeMagnusKeck/Nibbler](https://github.com/HelgeMagnusKeck/Nibbler) |
 | `mistral-5-nano`, `mistral-5-flash` | [HelgeMagnusKeck/Nibbler-Mistral-5-Nano](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano) |
 
-The originals keep one repository per model and cannot test the two larger models, so those live here. `main` holds only
+The originals keep one repository per model and cannot test the larger models, so those live here. `main` holds only
 this page and its tools. `bash sync.sh` shows how far each branch is behind its original and which files would
-conflict; it changes nothing. For the two larger models, a new version is merged only after its tests have passed with
+conflict; it changes nothing. For the larger models, a new version is merged only after its tests have passed with
 the model itself.
 
 Changes that also help the original models go to the originals as pull requests. On Windows and RTX Spark laptops, use

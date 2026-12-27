@@ -122,15 +122,15 @@ def banner():
     w, h = 1200, 330
     b = [f'<rect width="{w}" height="{h}" rx="14" fill="{c["bg"]}"/>',
          f'<rect x=".5" y=".5" width="{w - 1}" height="{h - 1}" rx="13.5" fill="none" stroke="{c["line"]}"/>']
-    # a nibble is four bits: four columns of them, one per model
+    # a nibble is four bits: four columns of them, one per branch
     for i, k in enumerate(("qwen4", "qwen38", "nano", "flash")):
         for j in range(4):
             on = (0b1011, 0b0110, 0b1101, 0b1010)[i] >> j & 1
             b.append(f'<rect x="{1000 + i * 38}" y="{48 + j * 30}" width="30" height="22" rx="5" fill="{d[k]}" opacity="{1 if on else .22}"/>')
     b += [text(48, 98, "Nibbler-GB10", c["ink"], 58, weight=700),
-          text(50, 138, "Four large language models, each on one NVIDIA DGX Spark", c["ink"], 23),
+          text(50, 138, "Large language models, each on one NVIDIA DGX Spark", c["ink"], 23),
           text(50, 168, "C++ and CUDA, written for the chip · OpenAI and Anthropic APIs · MIT", c["ink2"], 17)]
-    cards = [("qwen4", "35B · 3B active", "198-228 tok/s"), ("qwen38", "125B · 6B active", "57-130 tok/s"),
+    cards = [("qwen4", "35B · 3B active", "198-228 tok/s"), ("qwen38", "125B · 6B active, + Agent-Venus", "57-130 tok/s"),
              ("nano", "95B · 7B active", "84-95 tok/s"), ("flash", "422B · 24B active", "45 tok/s")]
     for i, (k, size, speed) in enumerate(cards):
         x = 48 + i * 280
@@ -138,7 +138,7 @@ def banner():
               f'<rect x="{x + 16}" y="222" width="10" height="10" rx="3" fill="{d[k]}"/>',
               text(x + 34, 232, NAMES[k], c["ink"], 16, weight=600), text(x + 16, 254, size, c["ink2"], 14),
               text(x + 16, 283, speed, c["ink"], 22, weight=700)]
-    label = "Nibbler-GB10: four large language models, each on one NVIDIA DGX Spark. " + "; ".join(f"{NAMES[k]} {s}" for k, _, s in cards)
+    label = "Nibbler-GB10: large language models, each on one NVIDIA DGX Spark. " + "; ".join(f"{NAMES[k]} {s}" for k, _, s in cards)
     (HERE / "banner.svg").write_text(svg(w, h, label, b), encoding="utf-8", newline="\n")
 
 
