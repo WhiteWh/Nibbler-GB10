@@ -49,7 +49,11 @@ build/fn/bin/nibbler --model-dir <Qwen3.8-Flash-Next-NVFP4> --drafter-dir <Qwen3
 ## Fine-tunes of the same model
 
 A fine-tune with the same sizes and tensor names runs in the same binary: give its folder as `--model-dir`. Run with
-one so far, [inclusionAI/Agent-Venus-125BA6B](https://huggingface.co/inclusionAI/Agent-Venus-125BA6B) in NVFP4.
+one so far, [inclusionAI/Agent-Venus-125BA6B](https://huggingface.co/inclusionAI/Agent-Venus-125BA6B) in NVFP4
+([wzy2786/Agent-Venus-125BA6B-NVFP4](https://huggingface.co/wzy2786/Agent-Venus-125BA6B-NVFP4)): Russian 37.3 tok/s,
+code 79.1, English 43.8, against 44.6 / 95.5 / 56.5 of the original on the same server (0.4.12, one request, greedy).
+Some of its long answers repeat themselves (18 of 243 in one agent session, past about 230K tokens of context); it does
+so without the side file too.
 
 - The n-gram table may lie in one file or be spread over several; the engine maps every file that holds a part of it.
 - `NIBBLER_NGRAM_DIR=<another checkpoint>` reads the table from another folder, for a fine-tune on a slow disk whose
@@ -57,7 +61,8 @@ one so far, [inclusionAI/Agent-Venus-125BA6B](https://huggingface.co/inclusionAI
 - `dense_w4` needs a side file fitted on the fine-tune's own weights (below); `NIBBLER_W4_SHA256=<its sha256>` tells
   the engine to accept it. Without `--w4-file` the dense matrices stay in their higher-precision forms, and writing is
   slower.
-- The original's DFlash 2 drafter works, but guesses fewer tokens a round than for the model it was made for.
+- The original's DFlash 2 drafter works, but guesses fewer tokens a round than for the model it was made for (Agent-Venus:
+  1.59 against 1.81 on Russian, 4.80 against 4.94 on code, 2.24 against 2.56 on English).
 
 ## What differs from Qwen4
 
