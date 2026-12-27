@@ -279,7 +279,7 @@ The server also answers the OpenAI Responses and Anthropic Messages APIs, and sh
 | Mistral 5 Flash | GB10, this branch: writing on 0.4.15; reading and three at once on 0.4.14 (`b44b3b1`) | our measurement; the older ones in [our pull request](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/pull/19) |
 
 - The numbers of Qwen4-35B and Mistral 5 Nano are from older versions than their branches (0.4.16 and 0.4.17). For Qwen4-35B, 0.4.16 is only built on our machine, not run with the model.
-- The driver error: on driver 580.196.07, `cudaGraphExecUpdate` reports success but keeps the old cluster size, so a short prompt read after a shorter one can come out wrong. On Mistral 5 Flash, the build without the workaround gave other texts on 28 of 53 prompts than the same build without prompt graphs; with the workaround all 53 were the same. `nano_graph_update_test` in the two Mistral branches shows the error on a machine without a model.
+- The driver error: on driver 580.196.07, `cudaGraphExecUpdate` reports success but keeps the old cluster size, so a short prompt read after a shorter one can come out wrong. On Mistral 5 Flash, our 0.4.16 build with prompt graphs gave other texts on 28 of 53 prompts than without them. Since 0.4.17 prompt graphs are off by default on Linux, and with them off the texts are right. `nano_graph_update_test` in the two Mistral branches shows the error on a machine without a model.
 - The accuracy of Qwen4-35B and Mistral 5 Nano was measured by the original's author on an RTX Spark laptop.
 - The charts are drawn by [`docs/readme/charts.py`](docs/readme/charts.py).
 
