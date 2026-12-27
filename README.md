@@ -24,9 +24,9 @@ use, and everything runs on your own machine.
 
 | Model | Weights on Hugging Face | Branch | Engine version |
 |---|---|---|---|
-| **Qwen4-35B-A3B** | [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) | [`qwen4-35b`](../../tree/qwen4-35b) | Nibbler 0.4.16, unchanged |
+| **Qwen4-35B-A3B** | [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) | [`qwen4-35b`](../../tree/qwen4-35b) | Nibbler 0.4.16, with a switch that records training data for the draft head (off by default) |
 | **Qwen3.8-Flash-Next** | [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) | [`qwen3.8-flash-next`](../../tree/qwen3.8-flash-next) | ours, on Nibbler 0.4.16 |
-| **Mistral 5 Nano 95B-A7B** | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | [`mistral-5-nano`](../../tree/mistral-5-nano) | Nibbler for Mistral 0.4.17, unchanged |
+| **Mistral 5 Nano 95B-A7B** | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | [`mistral-5-nano`](../../tree/mistral-5-nano) | Nibbler for Mistral 0.4.17, with our workaround for a driver error |
 | **Mistral 5 Flash 422B-A24B** | [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) | [`mistral-5-flash`](../../tree/mistral-5-flash) | ours, on Nibbler for Mistral 0.4.17 |
 
 **Which one?**
@@ -278,7 +278,8 @@ The server also answers the OpenAI Responses and Anthropic Messages APIs, and sh
 | Mistral 5 Nano | MSI EdgeXpert, 0.4.13 and 0.4.14 in Docker, a machine in daily use | another user's [test report](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/issues/8) |
 | Mistral 5 Flash | GB10, this branch: writing on 0.4.15; reading and three at once on 0.4.14 (`b44b3b1`) | our measurement; the older ones in [our pull request](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/pull/19) |
 
-- We have not run the newest versions of the two unchanged branches (0.4.16 and 0.4.17) on our machine. The numbers are from older versions.
+- The numbers of Qwen4-35B and Mistral 5 Nano are from older versions than their branches (0.4.16 and 0.4.17). For Qwen4-35B, 0.4.16 is only built on our machine, not run with the model.
+- The driver error: on driver 580.196.07, `cudaGraphExecUpdate` reports success but keeps the old cluster size, so a short prompt read after a shorter one can come out wrong. On Mistral 5 Flash, the build without the workaround gave other texts on 28 of 53 prompts than the same build without prompt graphs; with the workaround all 53 were the same. `nano_graph_update_test` in the two Mistral branches shows the error on a machine without a model.
 - The accuracy of Qwen4-35B and Mistral 5 Nano was measured by the original's author on an RTX Spark laptop.
 - The charts are drawn by [`docs/readme/charts.py`](docs/readme/charts.py).
 
