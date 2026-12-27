@@ -25,7 +25,7 @@ use, and everything runs on your own machine.
 | Model | Weights on Hugging Face | Branch | Engine version |
 |---|---|---|---|
 | **Qwen4-35B-A3B** | [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) | [`qwen4-35b`](../../tree/qwen4-35b) | Nibbler 0.4.16, unchanged |
-| **Qwen3.8-Flash-Next** | [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) | [`qwen3.8-flash-next`](../../tree/qwen3.8-flash-next) | ours, on Nibbler 0.4.12 |
+| **Qwen3.8-Flash-Next** | [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) | [`qwen3.8-flash-next`](../../tree/qwen3.8-flash-next) | ours, on Nibbler 0.4.16 |
 | **Mistral 5 Nano 95B-A7B** | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | [`mistral-5-nano`](../../tree/mistral-5-nano) | Nibbler for Mistral 0.4.17, unchanged |
 | **Mistral 5 Flash 422B-A24B** | [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) | [`mistral-5-flash`](../../tree/mistral-5-flash) | ours, on Nibbler for Mistral 0.4.16 |
 
@@ -117,6 +117,9 @@ With a conversation of 504K tokens in each slot:
 
 Three documents of 504K tokens were searched at once: 3 of 3 found, and the second turn came from the cache in 0.2 s.
 
+The numbers above are from the build on Nibbler 0.4.12. The one on 0.4.16, against it on 53 prompts at temperature 0:
+Russian text +7.5 % (5.6 to 9.5), code +2.9 % (-0.4 to +6.6), English -0.7 % (-5.4 to +3.5).
+
 </details>
 
 <details>
@@ -200,6 +203,10 @@ build/fn/bin/nibbler --model-dir <Qwen3.8-Flash-Next-NVFP4> --drafter-dir <Qwen3
 
 The side file for `--w4-file` is made with `tools/w4cal`. How, and what happens without it:
 [docs/flash-next.md](../../blob/qwen3.8-flash-next/docs/flash-next.md)
+
+The same build runs fine-tunes of the model, for example
+[inclusionAI/Agent-Venus-125BA6B](https://huggingface.co/inclusionAI/Agent-Venus-125BA6B) in NVFP4; what they need is in
+the same document.
 
 ### Mistral 5 Nano 95B-A7B
 
